@@ -22,6 +22,7 @@ state_dir="$configDir/vitals-state"
 : "${GEMINI_MODEL:=gemini-pro-latest}"
 : "${VITALS_HERDR_RECONCILE:=1}"
 : "${VITALS_HERDR_RECONCILE_BUDGET_S:=3}"
+: "${VITALS_HERDR_AGENT:=claude}"
 
 self="$0"; [ -L "$self" ] && self="$(readlink "$self")"
 libfile="$(cd "$(dirname "$self")" && pwd)/vitals-lib.sh"
@@ -199,6 +200,54 @@ ai_live() {
 # reescribe la línea 3 en cada evento, así que una sesión se cura sola en
 # cuanto se usa; esto solo cubre el hueco de las que no reciben ninguno.
 
+# Binario de herdr, por las tres puertas conocidas y en este orden: el que
+# herdr inyecta en el panel, el del PATH, y el que anotó en su sidecar
+# cualquier sesión que viva en un panel. El tercero no es redundante: SwiftBar
+# lanza el plugin con /usr/bin:/bin:/usr/sbin:/sbin, donde herdr no está
+# (medido), así que sin el sidecar no habría binario que llamar.
+herdr_bin() {
+  local bin="${HERDR_BIN_PATH:-}" tmp sbin
+  [ -x "$bin" ] || bin=$(command -v herdr 2>/dev/null)
+  if [ ! -x "$bin" ]; then
+    for tmp in "$state_dir"/*.herdr; do
+      [ -f "$tmp" ] || continue
+      { read -r _; read -r _; read -r sbin; } <"$tmp" || continue
+      [ -x "$sbin" ] && { bin="$sbin"; break; }
+    done
+  fi
+  [ -x "$bin" ] || return 1
+  printf '%s' "$bin"
+}
+
+# Sockets candidatos, una línea "socket<TAB>app" por servidor: los que anotaron
+# las sesiones y los del directorio de sesiones de herdr, deduplicados por
+# socket conservando el primero —que es el que trae también la app dueña de la
+# ventana—. Se emiten TODOS: varios servidores de herdr a la vez es un caso
+# legítimo, y un mapa construido contra uno solo sería una identidad inventada
+# para las sesiones de los demás.
+# El separador es un TAB de verdad (printf '\t'), no la secuencia literal
+# "\t": dentro de comillas dobles bash no la interpreta, y así fue como cada
+# candidato de sidecar salía como "…herdr.sock\tiTerm.app" —un socket que no
+# existe—. La llamada fallaba con server_not_running en cada listado (está en
+# herdr.log, decenas de veces) y la reconciliación solo sobrevivía porque el
+# glob de ~/.config aportaba el mismo socket sin la app pegada.
+herdr_sockets() {
+  local tmp sock app cand="" tab
+  tab=$(printf '\t')
+  for tmp in "$state_dir"/*.herdr; do
+    [ -f "$tmp" ] || continue
+    { read -r sock; read -r app; } <"$tmp" || continue
+    [ -n "$sock" ] && cand="$cand$sock$tab$app
+"
+  done
+  for tmp in "$HOME"/.config/herdr/sessions/*/herdr.sock; do
+    [ -S "$tmp" ] && cand="$cand$tmp
+"
+  done
+  [ -n "$cand" ] || return 1
+  printf '%s' "$cand" | awk -F'\t' '$1 != "" && !seen[$1]++'
+}
+
 # Imprime una línea por cada panel con un `claude` en primer plano:
 #   pid \t pane_id \t socket \t app_de_la_ventana \t binario \t cwd
 #
@@ -212,39 +261,15 @@ ai_live() {
 # Sin binario de herdr o sin sockets no llama a nada y no imprime nada: fuera de
 # herdr esto cuesta cero y no deja rastro en el log.
 herdr_pid_map() { # $1 = cwd pendientes, uno por línea
-  local pend="$1" bin sbin cand sock app pane pcwd tmp acc panes diag
+  local pend="$1" bin cand sock app pane pcwd tmp acc panes diag
   local budget t0="$SECONDS" nl='
 '
   budget="$VITALS_HERDR_RECONCILE_BUDGET_S"
   case "$budget" in '' | *[!0-9]* | 0) budget=3 ;; esac
   diag="$state_dir/herdr.log"
   [ -n "$pend" ] || return 0
-
-  # Binario: el que herdr inyecta en el panel, el del PATH, o el que anotó
-  # cualquier sesión que viva en un panel. El tercero no es redundante:
-  # SwiftBar lanza el plugin con /usr/bin:/bin:/usr/sbin:/sbin, donde herdr no
-  # está (medido), así que sin el sidecar no habría binario que llamar.
-  bin="${HERDR_BIN_PATH:-}"
-  [ -x "$bin" ] || bin=$(command -v herdr 2>/dev/null)
-
-  # Sockets: los que anotaron las sesiones y los del directorio de sesiones de
-  # herdr, deduplicados conservando el primero —que es el que trae también la
-  # app dueña de la ventana—. Se recorren TODOS: varios servidores de herdr a
-  # la vez es un caso legítimo, y un mapa construido contra uno solo sería una
-  # identidad inventada para las sesiones de los demás.
-  cand=""
-  for tmp in "$state_dir"/*.herdr; do
-    [ -f "$tmp" ] || continue
-    { read -r sock; read -r app; read -r sbin; } <"$tmp" || continue
-    [ -x "$bin" ] || { [ -x "$sbin" ] && bin="$sbin"; }
-    [ -n "$sock" ] && cand="$cand$sock\t$app$nl"
-  done
-  for tmp in "$HOME"/.config/herdr/sessions/*/herdr.sock; do
-    [ -S "$tmp" ] && cand="$cand$tmp$nl"
-  done
-  [ -x "$bin" ] || return 0
-  [ -n "$cand" ] || return 0
-  cand=$(printf '%s' "$cand" | awk -F'\t' '$1 != "" && !seen[$1]++')
+  bin=$(herdr_bin) || return 0
+  cand=$(herdr_sockets) || return 0
 
   tmp=$(mktemp "${TMPDIR:-/tmp}/vitals-herdr.XXXXXX") || return 0
   acc=$(mktemp "${TMPDIR:-/tmp}/vitals-herdr.XXXXXX") || { rm -f "$tmp"; return 0; }
@@ -293,6 +318,66 @@ EOC
   rm -f "$tmp" "$acc"
 }
 
+# ============ reconciliación de ESTADO con herdr ============
+#
+# Siete sesiones se midieron diciendo «te espero» durante 117-147 horas
+# mientras `herdr agent list` decía 0 bloqueadas. Su línea 1 la escribió el
+# código anterior al arreglo del notification_type, y es un punto fijo: el
+# evento que la corregiría es justo el que una sesión quieta no recibe. El
+# defecto no está en el estado de hoy sino en los DATOS que dejó el defecto de
+# ayer, así que ninguna mejora del hook lo alcanza.
+#
+# La regla de quién gana es por CALIDAD del dato, no por fuente:
+#   - Un "waiting" CON marca de formato (línea 5) es palabra de primera mano
+#     del código arreglado. Nadie lo pisa, ni herdr: herdr deduce por
+#     heurística de títulos en los paneles donde vitals no ha reportado, y
+#     dejar que una heurística tape un permission_prompt real sería cambiar el
+#     falso positivo por un falso negativo.
+#   - Un "waiting" SIN marca lo escribió la versión que traducía CUALQUIER
+#     Notification a "waiting": trece de catorce tipos no significan "te
+#     espero". Contra ese dato, la lectura actual de herdr —aunque sea
+#     heurística— es estrictamente mejor información, y se le pregunta en el
+#     momento del listado. blocked lo confirma (sigue rojo), working/idle/done
+#     lo desmienten (se muestra lo que herdr ve). Sin respuesta, sin pane o
+#     con un estado que no entendemos, se queda el rojo: preferimos el falso
+#     positivo conocido a inventar un verde.
+#
+# Igual que la identidad, se resuelve AL VUELO y no se escribe nada: un
+# arreglo persistido por fuera del hook podría quedarse afirmando algo falso,
+# y no hace falta —cualquier evento real reescribe el archivo con marca y esta
+# consulta deja de dispararse para esa sesión—. El costo es una llamada
+# `agent list` por servidor y solo en los listados donde aún existan filas
+# sospechosas: la clase se extingue sola.
+#
+# Imprime una línea por agente reportado o deducido por herdr:
+#   socket \t pane_id \t agent_status   (idle|working|blocked|done|unknown)
+herdr_status_map() {
+  local bin cand sock tmp diag="$state_dir/herdr.log"
+  local budget t0="$SECONDS"
+  budget="$VITALS_HERDR_RECONCILE_BUDGET_S"
+  case "$budget" in '' | *[!0-9]* | 0) budget=3 ;; esac
+  bin=$(herdr_bin) || return 0
+  cand=$(herdr_sockets) || return 0
+  tmp=$(mktemp "${TMPDIR:-/tmp}/vitals-herdr.XXXXXX") || return 0
+  while IFS=$'\t' read -r sock _; do
+    [ -n "$sock" ] || continue
+    [ $((SECONDS - t0)) -lt "$budget" ] || break
+    if HERDR_SOCKET_PATH="$sock" HERDR_BIN_PATH="$bin" \
+         vitals_herdr_to "$diag" "$tmp" agent list; then
+      # Un timeout deja el archivo a medias y jq aborta: se anota en vez de
+      # tragarse, y las filas sin respuesta conservan su rojo, que es la
+      # degradación segura.
+      jq -r --arg s "$sock" --arg a "$VITALS_HERDR_AGENT" '
+        .result.agents[]? | select(.agent == $a)
+        | [$s, .pane_id, .agent_status] | @tsv' <"$tmp" 2>/dev/null ||
+        vitals_herdr_log "$diag" "respuesta ilegible de agent list en $sock"
+    fi
+  done <<EOC
+$cand
+EOC
+  rm -f "$tmp"
+}
+
 # ======================= inventario de sesiones =======================
 
 # Emite una fila TSV por sesión viva, de 10 columnas:
@@ -313,7 +398,7 @@ EOC
 # metía el badge en la columna de la identidad, y `vitals go` intentaba saltar a
 # una ventana llamada "F3". 0x1F no es espacio en blanco, así que no colapsa.
 collect_sessions() {
-  local f state cwd uuid pid proj mt now key badge rows="" pend="" map
+  local f state cwd uuid pid proj mt now key badge fmt suspect rows="" pend="" susp=0 map smap
   local T=$'\t'
   now=$(date +%s)
   for f in "$state_dir"/*; do
@@ -324,6 +409,7 @@ collect_sessions() {
     cwd=$(sed -n 2p "$f")
     uuid=$(sed -n 3p "$f")
     pid=$(sed -n 4p "$f")
+    fmt=$(sed -n 5p "$f")
 
     vitals_alive "$pid"
     [ $? -eq 1 ] && continue    # 0 = viva · 2 = desconocida (versión anterior)
@@ -336,6 +422,15 @@ collect_sessions() {
       working) key=1 ;;
       *)       key=2 ;;
     esac
+
+    # Un "waiting" sin marca de formato (línea 5) lo escribió la versión que
+    # traducía cualquier Notification a "waiting": se marca sospechoso y más
+    # abajo se contrasta contra lo que herdr ve HOY (ver herdr_status_map).
+    # Los demás estados viejos no gritan rojo, así que no se les pregunta nada.
+    suspect=0
+    if [ "$state" = waiting ] && [ -z "$fmt" ]; then
+      suspect=1; susp=1
+    fi
 
     badge=""
     if [ -n "$cwd" ] && type vitals_audit_badge >/dev/null 2>&1; then
@@ -351,28 +446,39 @@ collect_sessions() {
     fi
 
     # Las columnas 8, 9 y 10 (socket, app, binario) nacen vacías y solo las
-    # rellena la reconciliación. Las columnas 11 y 12 —PID y cwd— existen para
-    # el cruce con el mapa de herdr y el awk de abajo las descarta: ni el PID
-    # ni la ruta salen nunca de esta función.
-    rows="$rows$key$T$state$T$proj$T$((now - mt))$T$uuid$T$badge$T$f.herdr$T$T$T$T$pid$T$cwd
+    # rellena la reconciliación. Las columnas 11, 12 y 13 —PID, cwd y marca de
+    # sospecha— existen para el cruce con los mapas de herdr y el awk de abajo
+    # las descarta: ninguna sale nunca de esta función.
+    rows="$rows$key$T$state$T$proj$T$((now - mt))$T$uuid$T$badge$T$f.herdr$T$T$T$T$pid$T$cwd$T$suspect
 "
   done
 
   [ -n "$rows" ] || return 0
-  if [ "$VITALS_HERDR_RECONCILE" != 1 ] || [ -z "$pend" ] ||
+  if [ "$VITALS_HERDR_RECONCILE" != 1 ] ||
+     { [ -z "$pend" ] && [ "$susp" != 1 ]; } ||
      ! type vitals_herdr_to >/dev/null 2>&1 ||
      ! command -v jq >/dev/null 2>&1; then
     printf '%s' "$rows" | cut -f1-10
     return 0
   fi
 
-  # El mapa viaja por el entorno y no por `-v`: awk interpreta las secuencias
-  # de escape del valor de `-v`, y una ruta con backslash saldría cambiada.
-  # Una fila solo se reata a un panel si coinciden PID **y** cwd: los PID se
-  # reciclan, y atar una sesión al panel equivocado sería peor que dejarla con
-  # su identidad vieja. Si no hay confirmación, no se inventa nada.
-  map=$(herdr_pid_map "$(printf '%s' "$pend" | sort -u)")
-  printf '%s' "$rows" | VITALS_HERDR_MAP="$map" awk -F'\t' -v OFS='\t' '
+  # Los mapas viajan por el entorno y no por `-v`: awk interpreta las
+  # secuencias de escape del valor de `-v`, y una ruta con backslash saldría
+  # cambiada.
+  # Identidad: una fila solo se reata a un panel si coinciden PID **y** cwd:
+  # los PID se reciclan, y atar una sesión al panel equivocado sería peor que
+  # dejarla con su identidad vieja. Si no hay confirmación, no se inventa nada.
+  # Estado: solo se toca una fila sospechosa (col 13), y solo si su panel se
+  # identifica sin ambigüedad — por (socket, pane) cuando la reconciliación
+  # trajo el socket, o por pane a solas cuando ese pane existe en UN solo
+  # servidor. blocked confirma el rojo; working/idle/done lo desmienten;
+  # cualquier otra cosa, o ningún dato, lo deja: preferimos el falso positivo
+  # conocido a inventar un verde.
+  map=""; smap=""
+  [ -n "$pend" ] && map=$(herdr_pid_map "$(printf '%s' "$pend" | sort -u)")
+  [ "$susp" = 1 ] && smap=$(herdr_status_map)
+  printf '%s' "$rows" | VITALS_HERDR_MAP="$map" VITALS_HERDR_STATUS="$smap" \
+    awk -F'\t' -v OFS='\t' '
     BEGIN {
       n = split(ENVIRON["VITALS_HERDR_MAP"], lines, "\n")
       for (i = 1; i <= n; i++) {
@@ -380,11 +486,24 @@ collect_sessions() {
         pane[a[1]] = a[2]; sock[a[1]] = a[3]
         app[a[1]] = a[4];  bin[a[1]] = a[5]; pcwd[a[1]] = a[6]
       }
+      m = split(ENVIRON["VITALS_HERDR_STATUS"], slines, "\n")
+      for (i = 1; i <= m; i++) {
+        if (split(slines[i], b, "\t") < 3) continue
+        hstat[b[1], b[2]] = b[3]              # (socket, pane) -> estado
+        seenp[b[2]]++; bypane[b[2]] = b[3]
+      }
     }
     {
       pid = $11
       if (index($5, ":") == 0 && pid != "" && (pid in pane) && pcwd[pid] == $12) {
         $5 = pane[pid]; $8 = sock[pid]; $9 = app[pid]; $10 = bin[pid]
+      }
+      if ($13 == 1 && index($5, ":") > 0) {
+        st = ""
+        if ($8 != "" && (($8, $5) in hstat)) st = hstat[$8, $5]
+        else if (seenp[$5] == 1)             st = bypane[$5]
+        if (st == "working")                   { $2 = "working"; $1 = 1 }
+        else if (st == "idle" || st == "done") { $2 = "idle";    $1 = 2 }
       }
       print $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
     }'

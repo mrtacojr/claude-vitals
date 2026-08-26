@@ -394,6 +394,16 @@ vitals_state_internal() { # $1 = evento del hook  $2 = notification_type
 # Sesiones: identidad y liveness
 # ===========================================================================
 
+# Marca de formato del archivo de estado (línea 5). La estampa todo escritor
+# cuyo estado deriva del notification_type; su AUSENCIA es información: la
+# línea 1 la escribió una versión con el defecto que traducía cualquier
+# Notification a "waiting", y quedó demostrado que ese dato no se corrige solo
+# —el evento que lo corregiría es justo el que una sesión quieta no recibe—.
+# Un "waiting" sin marca es sospechoso y `vitals` lo contrasta contra herdr en
+# el listado; uno con marca es palabra de primera mano y nadie lo pisa.
+# shellcheck disable=SC2034  # la consumen los scripts que hacen source de esto
+VITALS_STATE_FMT=v2
+
 # UUID de la sesión de iTerm2 (ITERM_SESSION_ID viene como "w12t0p0:UUID").
 # Solo se guarda el UUID: el prefijo de ventana/tab se queda obsoleto si mueves
 # la pestaña, el UUID no.
@@ -429,7 +439,8 @@ vitals_target_is_pane() { # $1 = contenido de la línea 3
 # herdr deja al lado de su estado el socket de su servidor, la app dueña de la
 # ventana y la ruta del binario —SwiftBar tampoco hereda el PATH que tiene a
 # herdr (comprobado: no está en /usr/bin:/bin:/usr/sbin:/sbin)—. Va en un
-# archivo aparte a propósito: el estado sigue siendo de 4 líneas exactas.
+# archivo aparte a propósito: el estado sigue siendo de líneas contadas
+# (5 desde que la última es la marca de formato).
 vitals_herdr_sidecar_write() { # $1 = ruta del sidecar
   vitals_in_herdr || return 0
   [ -n "${HERDR_SOCKET_PATH:-}" ] || return 0

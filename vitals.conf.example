@@ -57,9 +57,12 @@
                           # Déjalo por debajo del timeout del hook en settings.json (5 s por default).
 #VITALS_HERDR_RECONCILE=1 # `vitals` le pregunta a herdr por el panel de las sesiones cuya
                           # identidad todavía es el UUID de iTerm2 (las que llevan tanto sin
-                          # eventos que nunca migraron). Se resuelve en memoria y NO se escribe
-                          # nada. Si ninguna fila lo necesita no se hace ni una llamada, y fuera
-                          # de herdr no se hace nunca. Ponlo en 0 para desactivarlo.
+                          # eventos que nunca migraron), y por el estado real de las que dicen
+                          # "waiting" en un archivo sin marca de formato (escrito por una versión
+                          # anterior: ese rojo es sospechoso y no se corrige solo). Se resuelve
+                          # en memoria y NO se escribe nada. Si ninguna fila lo necesita no se
+                          # hace ni una llamada, y fuera de herdr no se hace nunca. Ponlo en 0
+                          # para desactivar las dos cosas.
 #VITALS_HERDR_RECONCILE_BUDGET_S=3 # presupuesto TOTAL de esa reconciliación. Al agotarse, las
                           # filas sin resolver conservan su identidad anterior: nunca se inventa
                           # una. Existe para que un herdr que acepta la conexión y no responde no

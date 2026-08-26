@@ -7,11 +7,16 @@
 #
 # Estados: working (verde), idle (amarillo), waiting (rojo, esperando al usuario)
 #
-# Archivo de estado, ~/.claude/vitals-state/<session_id>, 4 líneas:
-#   1: estado · 2: cwd del proyecto · 3: identidad de la ventana · 4: PID de claude
+# Archivo de estado, ~/.claude/vitals-state/<session_id>, 5 líneas:
+#   1: estado · 2: cwd del proyecto · 3: identidad de la ventana · 4: PID de
+#   claude · 5: marca de formato (VITALS_STATE_FMT)
 # Las líneas 3 y 4 son las que permiten `vitals go` y descartar sesiones muertas.
 # La línea 3 es el pane_id de herdr (w2:p3) cuando la sesión vive en un panel, y
 # el UUID de iTerm2 cuando no: se distinguen por el ':' que solo el pane_id lleva.
+# La línea 5 dice que el estado lo escribió código que honra el
+# notification_type; un archivo de 4 líneas lo escribió la versión que traducía
+# cualquier Notification a "waiting", y su "waiting" es sospechoso, no palabra
+# santa (ver la reconciliación de estado en `vitals`).
 
 input=$(cat)
 
@@ -109,9 +114,14 @@ report_metadata() {
     "$ctx" "$cost" "$ia" </dev/null >/dev/null 2>&1 &
 }
 
-set_state() {
-  printf '%s\n%s\n%s\n%s\n' \
-    "$1" "$cwd" "$(vitals_session_target)" "$(vitals_claude_pid)" >"$state_dir/$session"
+# La marca de formato (línea 5) por default es la vigente: este código deriva
+# el estado del notification_type. El único llamador que pasa otra cosa es el
+# fallback de Notification, que hereda un estado de un archivo viejo y debe
+# heredar también su sospecha.
+set_state() { # $1 = estado  $2 = marca de formato (default: VITALS_STATE_FMT)
+  printf '%s\n%s\n%s\n%s\n%s\n' \
+    "$1" "$cwd" "$(vitals_session_target)" "$(vitals_claude_pid)" \
+    "${2-$VITALS_STATE_FMT}" >"$state_dir/$session"
   vitals_herdr_sidecar_write "$state_dir/$session.herdr"
 }
 
@@ -239,11 +249,16 @@ case "$event" in
     # por sesiones que no necesitan nada. Un tipo que no reconocemos conserva el
     # estado anterior en vez de inventar uno.
     nstate=$(vitals_state_internal "$event" "$ntype") || nstate=""
+    nfmt="$VITALS_STATE_FMT"
     if [ -z "$nstate" ]; then
       nstate=$(sed -n 1p "$state_dir/$session" 2>/dev/null)
       [ -n "$nstate" ] || nstate=idle
+      # La marca de formato viaja con el estado: copiar un "waiting" de un
+      # archivo viejo no lo vuelve de fiar, y estamparlo aquí lo blanquearía
+      # ante la reconciliación de `vitals`.
+      nfmt=$(sed -n 5p "$state_dir/$session" 2>/dev/null)
     fi
-    set_state "$nstate"
+    set_state "$nstate" "$nfmt"
     case "$nstate" in
       waiting) tab_color 230 40 40 ;;
       working) tab_color 0 190 70 ;;
