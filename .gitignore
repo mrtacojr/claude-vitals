@@ -3,3 +3,6 @@
 
 # Artefactos de la auditoría 3-IA (contienen rutas locales)
 .audit/
+
+# Worktrees temporales de agentes (contienen copias del repo y rutas locales)
+.claude/
