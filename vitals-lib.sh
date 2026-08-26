@@ -183,6 +183,52 @@ vitals_attention() { # $1 = once|yes|fireworks
 }
 
 # ===========================================================================
+# Jaula de pruebas (VITALS_JAIL)
+# ===========================================================================
+# Probar `vitals go` ya interrumpió dos veces al usuario: una prueba alcanzó el
+# herdr REAL y le robó el foco del panel donde estaba trabajando. Las dos veces
+# estaba prohibido por escrito, así que el dato es que la prohibición no
+# protege: el código tiene VARIAS vías para llegar al binario y al socket
+# (HERDR_BIN_PATH, `command -v herdr`, la ruta anotada en los sidecars .herdr,
+# los sockets de los sidecars, el HERDR_SOCKET_PATH heredado y el glob de
+# ~/.config/herdr/sessions), y un doble que tapa una deja las otras abiertas.
+#
+# La jaula es estructural, no disciplinaria: TODA ejecución de herdr pasa por
+# vitals_herdr_to —es el único exec del binario en el repo, a propósito— y ahí,
+# con VITALS_JAIL definida, se valida DESPUÉS de resolver: venga de donde venga
+# el binario, si no vive dentro de la jaula la llamada falla en voz alta con
+# rc 97 (un código propio: ni los 0/1 de herdr ni el 124 del timeout) en vez de
+# ejecutarse. Lo mismo para el socket. Así un descuido futuro —una prueba que
+# apunte al herdr real por cualquiera de las vías— falla visiblemente en vez de
+# enfocar un panel donde hay una persona trabajando.
+#
+# En producción VITALS_JAIL no está definida y esto cuesta una comparación.
+# El otro efecto que sale del proceso es osascript (notificaciones, activar
+# apps: también roba foco), y pasa por la misma jaula: vitals_osascript.
+
+# ¿$1 vive dentro de la jaula? Se normaliza la barra final para que
+# VITALS_JAIL=/x/ y /x se comporten igual.
+vitals_jailed() { # $1 = ruta a validar
+  case "$1" in "${VITALS_JAIL%/}"/*) return 0 ;; *) return 1 ;; esac
+}
+
+# osascript no se invoca a pelo en ningún punto del repo: bajo jaula solo se
+# ejecuta el doble $VITALS_JAIL/bin/osascript, y si la prueba no lo puso, la
+# llamada falla en voz alta en vez de tocarle el escritorio al usuario.
+vitals_osascript() {
+  if [ -n "${VITALS_JAIL:-}" ]; then
+    if [ -x "${VITALS_JAIL%/}/bin/osascript" ]; then
+      "${VITALS_JAIL%/}/bin/osascript" "$@"
+      return $?
+    fi
+    printf 'claude-vitals: JAULA: sin %s/bin/osascript; no se toca el escritorio\n' \
+      "${VITALS_JAIL%/}" >&2
+    return 97
+  fi
+  osascript "$@"
+}
+
+# ===========================================================================
 # Reporte a herdr
 # ===========================================================================
 # herdr deduce en qué estado está un panel leyendo el título de su terminal.
@@ -272,6 +318,24 @@ vitals_herdr_to() { # $1 = diagnóstico  $2 = archivo de salida  resto = argumen
   if [ -z "$bin" ]; then
     vitals_herdr_log "$diag" "sin binario herdr para: $*"
     return 1
+  fi
+  # La jaula valida el RESULTADO de la resolución, no una de sus fuentes: da
+  # igual si el binario llegó por HERDR_BIN_PATH, por el PATH, por un sidecar
+  # o por una fila reconciliada — si no vive dentro de VITALS_JAIL, no se
+  # ejecuta. El socket igual: uno heredado, anotado o descubierto que apunte
+  # fuera de la jaula haría que hasta un doble inocente hablara con el
+  # servidor real. Ver el bloque "Jaula de pruebas" arriba.
+  if [ -n "${VITALS_JAIL:-}" ]; then
+    if ! vitals_jailed "$bin"; then
+      vitals_herdr_log "$diag" "JAULA: binario fuera de VITALS_JAIL: $bin (herdr $*)"
+      printf 'claude-vitals: JAULA: binario herdr fuera de VITALS_JAIL: %s\n' "$bin" >&2
+      return 97
+    fi
+    if [ -n "${HERDR_SOCKET_PATH:-}" ] && ! vitals_jailed "$HERDR_SOCKET_PATH"; then
+      vitals_herdr_log "$diag" "JAULA: socket fuera de VITALS_JAIL: $HERDR_SOCKET_PATH (herdr $*)"
+      printf 'claude-vitals: JAULA: socket herdr fuera de VITALS_JAIL: %s\n' "$HERDR_SOCKET_PATH" >&2
+      return 97
+    fi
   fi
   secs="${VITALS_HERDR_TIMEOUT_S:-2}"
   # `0*` rechaza también "010": en aritmética de shell eso es octal (8), no 10.

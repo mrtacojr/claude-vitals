@@ -280,7 +280,9 @@ case "$event" in
         ntitle=$(notify_title)
         # sin comillas dobles ni backslashes en lo que se interpola a AppleScript
         ntitle=${ntitle//[\"\\]/}; body=${body//[\"\\]/}
-        osascript -e "display notification \"$body\" with title \"🔴 $ntitle\" subtitle \"claude-vitals\" sound name \"Ping\"" >/dev/null 2>&1
+        # Por vitals_osascript y no a pelo: bajo VITALS_JAIL una prueba nunca
+        # dispara una notificación real en el escritorio del usuario.
+        vitals_osascript -e "display notification \"$body\" with title \"🔴 $ntitle\" subtitle \"claude-vitals\" sound name \"Ping\"" >/dev/null 2>&1
       ) &
     fi
     ;;

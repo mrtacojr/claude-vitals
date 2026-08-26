@@ -305,8 +305,28 @@ y descomenta lo que quieras: apagar módulos (`VITALS_COST=0`), cambiar el umbra
 - [x] Descartar sesiones muertas por PID en vez de por antigüedad
 - [x] Ítem de barra de menú con contador y salto de un clic (SwiftBar)
 - [x] Reconciliar contra herdr el `waiting` heredado de versiones anteriores
+- [x] Jaula de pruebas: imposible alcanzar el herdr o el osascript reales desde un test
 - [ ] `vitals --watch` (refresco en vivo del resumen)
 - [ ] Historial de costo por proyecto
+
+## Pruebas
+
+```bash
+bash tests/run.sh
+```
+
+Las pruebas corren dentro de una **jaula** (`tests/harness.sh`): un directorio
+temporal con dobles de `herdr` y `osascript`, un `HOME` y un
+`CLAUDE_CONFIG_DIR` propios. La mitad estructural vive en el código de
+producción: con la variable `VITALS_JAIL` definida, `vitals_herdr_to` —el único
+punto del repo que ejecuta el binario de herdr— rechaza con `rc 97` cualquier
+binario o socket que se resuelva fuera de la jaula, venga por la vía que venga
+(`HERDR_BIN_PATH`, el PATH, un sidecar `.herdr`, un socket heredado o el glob
+de `~/.config/herdr/sessions`), y `vitals_osascript` hace lo mismo con el
+escritorio. `tests/test-jaula.sh` lo demuestra por medición: una prueba
+deliberadamente mal escrita por cada vía falla en voz alta, con un canario
+fuera de la jaula que delataría cualquier ejecución real. En producción
+`VITALS_JAIL` no existe y no cambia nada.
 
 ## Contribuir
 

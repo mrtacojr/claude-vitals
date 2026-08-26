@@ -547,7 +547,9 @@ cmd_summary() {
 # falta. El UUID lo guarda el hook desde ITERM_SESSION_ID; es estable aunque
 # muevas la pestaña de ventana.
 focus_iterm_session() { # $1 = uuid
-  osascript - "$1" <<'OSA' 2>/dev/null
+  # Por vitals_osascript: activar iTerm2 roba el foco, y bajo VITALS_JAIL una
+  # prueba debe fallar en voz alta antes que tocarle el escritorio al usuario.
+  vitals_osascript - "$1" <<'OSA' 2>/dev/null
 on run argv
   set target to item 1 of argv
   tell application "iTerm2"
@@ -581,19 +583,25 @@ OSA
 # su pane_id—, así que socket, app y binario pueden venir resueltos desde la
 # fila. El sidecar sigue mandando cuando existe: es el dato de primera mano.
 focus_herdr_pane() { # $1 = pane_id  $2 = sidecar  $3 = socket  $4 = app  $5 = binario
-  local sock="$3" app="$4" bin="$5"
+  local sock="$3" app="$4" bin="$5" diag="$state_dir/herdr.log"
   [ -f "$2" ] && { read -r sock; read -r app; read -r bin; } <"$2"
-  # El PATH de SwiftBar no lleva a herdr (medido), así que primero se intenta la
-  # ruta que la propia sesión anotó y solo después el PATH.
-  [ -x "$bin" ] || bin=$(command -v herdr 2>/dev/null)
-  if [ -z "$bin" ]; then
+  # El PATH de SwiftBar no lleva a herdr (medido), así que primero va la ruta
+  # que la propia sesión anotó; vitals_herdr_to remata con HERDR_BIN_PATH y el
+  # PATH. El exec ya no es directo: pasa por vitals_herdr —el ÚNICO punto que
+  # ejecuta el binario en todo el repo—, que le pone plazo (un herdr colgado
+  # ya no congela `vitals go`) y respeta la jaula de pruebas: era justo la vía
+  # por la que una prueba alcanzó al herdr real y enfocó un panel con una
+  # persona trabajando.
+  [ -n "$bin" ] || bin="${HERDR_BIN_PATH:-}"
+  if [ ! -x "$bin" ] && ! command -v herdr >/dev/null 2>&1; then
     echo "   ...pero no encuentro el binario 'herdr'." >&2
     return 1
   fi
   if [ -n "$sock" ]; then
-    HERDR_SOCKET_PATH="$sock" "$bin" agent focus "$1" >/dev/null 2>&1 || return 1
+    HERDR_SOCKET_PATH="$sock" HERDR_BIN_PATH="$bin" \
+      vitals_herdr "$diag" agent focus "$1" || return 1
   else
-    "$bin" agent focus "$1" >/dev/null 2>&1 || return 1
+    HERDR_BIN_PATH="$bin" vitals_herdr "$diag" agent focus "$1" || return 1
   fi
   # Levantar la ventana es el segundo paso, y su fallo se dice en voz alta en
   # vez de tragárselo: el panel quedó enfocado, pero puede seguir tapado.
@@ -601,7 +609,7 @@ focus_herdr_pane() { # $1 = pane_id  $2 = sidecar  $3 = socket  $4 = app  $5 = b
     echo "   (no sé qué app hospeda herdr: el panel quedó enfocado pero la ventana no se levantó)" >&2
     return 0
   }
-  osascript -e "tell application \"$app\" to activate" >/dev/null 2>&1 ||
+  vitals_osascript -e "tell application \"$app\" to activate" >/dev/null 2>&1 ||
     echo "   (no pude traer $app al frente; el panel sí quedó enfocado)" >&2
   return 0
 }
