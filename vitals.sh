@@ -91,19 +91,26 @@ if [ "$session_id" != "-" ] && type vitals_claude_pid >/dev/null 2>&1; then
   want3="$(vitals_session_target)"
   if [ ! -f "$sfile0" ]; then
     mkdir -p "$state_dir"
-    printf 'idle\n%s\n%s\n%s\n' \
-      "$cwd" "$want3" "$(vitals_claude_pid)" >"$sfile0"
+    # El alta estampa la marca de formato: un "idle" recién creado es palabra
+    # de primera mano, no un dato heredado.
+    printf 'idle\n%s\n%s\n%s\n%s\n' \
+      "$cwd" "$want3" "$(vitals_claude_pid)" "${VITALS_STATE_FMT:-}" >"$sfile0"
   elif { [ -n "$want3" ] && [ "$(sed -n 3p "$sfile0")" != "$want3" ]; } ||
        [ -z "$(sed -n 4p "$sfile0")" ]; then
     # La identidad solo se pisa cuando hay una mejor que escribir: si esta
     # sesión no sabe la suya (want3 vacío), se conserva la que ya estaba.
     l1=$(sed -n 1p "$sfile0"); l2=$(sed -n 2p "$sfile0")
+    # La marca de formato (línea 5) se conserva tal cual, presente o ausente:
+    # el relleno completa identidad y PID, no opina sobre el estado, y
+    # estamparla aquí blanquearía un "waiting" escrito por la versión con el
+    # defecto sin haberlo verificado.
+    l5=$(sed -n 5p "$sfile0")
     keep_mt=$(stat -f %m "$sfile0" 2>/dev/null)
     [ -n "$l1" ] || l1=idle
     [ -n "$l2" ] || l2="$cwd"
     [ -n "$want3" ] || want3=$(sed -n 3p "$sfile0")
-    printf '%s\n%s\n%s\n%s\n' \
-      "$l1" "$l2" "$want3" "$(vitals_claude_pid)" >"$sfile0"
+    printf '%s\n%s\n%s\n%s\n%s\n' \
+      "$l1" "$l2" "$want3" "$(vitals_claude_pid)" "$l5" >"$sfile0"
     [ -n "$keep_mt" ] && touch -m -t "$(date -r "$keep_mt" '+%Y%m%d%H%M.%S')" "$sfile0"
   fi
   # El socket de herdr y la app dueña de su ventana, para que `vitals go` siga

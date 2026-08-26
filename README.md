@@ -135,7 +135,7 @@ Tres piezas:
 
 1. **`vitals.sh`** (statusline): Claude Code invoca el comando configurado en `statusLine` de `~/.claude/settings.json` en cada refresco, pasándole un JSON por stdin (modelo, ventana de contexto, costo, session_id, workspace...). Con `refreshInterval: 1` se re-ejecuta cada segundo, lo que permite el parpadeo y el conteo de tiempo detenido. La consulta a git se cachea unos segundos para no castigar repos grandes.
 
-2. **`vitals-hook.sh`** (hooks): invocado en los eventos del ciclo de vida de cada sesión. Escribe el estado en `~/.claude/vitals-state/<session_id>` (línea 1: estado · 2: directorio del proyecto · 3: identidad de la ventana —el `pane_id` de herdr si la sesión vive en un panel, el UUID de iTerm2 si no— que es lo que permite `vitals go` · 4: PID de `claude`, que es lo que distingue una sesión viva de una terminal cerrada), pinta las señales visuales y dispara la notificación de macOS:
+2. **`vitals-hook.sh`** (hooks): invocado en los eventos del ciclo de vida de cada sesión. Escribe el estado en `~/.claude/vitals-state/<session_id>` (línea 1: estado · 2: directorio del proyecto · 3: identidad de la ventana —el `pane_id` de herdr si la sesión vive en un panel, el UUID de iTerm2 si no— que es lo que permite `vitals go` · 4: PID de `claude`, que es lo que distingue una sesión viva de una terminal cerrada · 5: marca de formato, que dice que el estado lo escribió código que clasifica por `notification_type`; un archivo sin la marca lo dejó una versión anterior y su `waiting` se trata como sospechoso, no como palabra santa), pinta las señales visuales y dispara la notificación de macOS:
    - `UserPromptSubmit` / `PostToolUse` → `working` (verde)
    - `Stop` / `SessionStart` → `idle` (amarillo)
    - `Notification` → depende del `notification_type`, no de que haya llegado una notificación:
@@ -180,7 +180,7 @@ herdr salen de la misma clasificación, con dos vocabularios (`waiting`↔`block
 que te esperan y el de bloqueadas que dice `herdr agent list` no pueden
 divergir: son la misma cuenta.
 
-Dos cosas más que solo pasan dentro de un panel:
+Tres cosas más que solo pasan dentro de un panel:
 
 - **La notificación de macOS se identifica por el título del panel.** Fuera de
   herdr el título es el nombre del directorio, que no distingue nada cuando
@@ -198,6 +198,19 @@ Dos cosas más que solo pasan dentro de un panel:
   escribe nada**: un `pane_id` guardado envejece mal, uno recalculado no puede.
   Si ninguna fila lo necesita, no se hace ni una llamada; se puede apagar con
   `VITALS_HERDR_RECONCILE=0`.
+- **El estado de una sesión quieta también se reconcilia.** Un `waiting` escrito
+  por una versión anterior —la que traducía cualquier `Notification` a
+  "esperando"— no se corrige solo: el evento que lo corregiría es justo el que
+  una sesión quieta no recibe, y se midieron siete sesiones seis días en rojo
+  mientras `herdr agent list` decía cero bloqueadas. La regla es por calidad
+  del dato: un `waiting` **con** marca de formato (línea 5) es palabra de
+  primera mano y nadie lo pisa, ni herdr; uno **sin** marca es sospechoso y en
+  el listado se contrasta contra lo que herdr ve hoy (`agent list`): `blocked`
+  lo confirma y sigue en rojo, `working`/`idle`/`done` lo desmienten, y sin
+  respuesta —o sin panel identificable— se queda el rojo, que es la degradación
+  segura. Igual que la identidad, **al vuelo y sin escribir nada**: cualquier
+  evento real reescribe el archivo con marca y la consulta se extingue sola.
+  Comparte el interruptor `VITALS_HERDR_RECONCILE`.
 
 Fuera de herdr no cambia absolutamente nada.
 
@@ -291,8 +304,29 @@ y descomenta lo que quieras: apagar módulos (`VITALS_COST=0`), cambiar el umbra
 - [x] `vitals go`: saltar a la ventana que te espera
 - [x] Descartar sesiones muertas por PID en vez de por antigüedad
 - [x] Ítem de barra de menú con contador y salto de un clic (SwiftBar)
+- [x] Reconciliar contra herdr el `waiting` heredado de versiones anteriores
+- [x] Jaula de pruebas: imposible alcanzar el herdr o el osascript reales desde un test
 - [ ] `vitals --watch` (refresco en vivo del resumen)
 - [ ] Historial de costo por proyecto
+
+## Pruebas
+
+```bash
+bash tests/run.sh
+```
+
+Las pruebas corren dentro de una **jaula** (`tests/harness.sh`): un directorio
+temporal con dobles de `herdr` y `osascript`, un `HOME` y un
+`CLAUDE_CONFIG_DIR` propios. La mitad estructural vive en el código de
+producción: con la variable `VITALS_JAIL` definida, `vitals_herdr_to` —el único
+punto del repo que ejecuta el binario de herdr— rechaza con `rc 97` cualquier
+binario o socket que se resuelva fuera de la jaula, venga por la vía que venga
+(`HERDR_BIN_PATH`, el PATH, un sidecar `.herdr`, un socket heredado o el glob
+de `~/.config/herdr/sessions`), y `vitals_osascript` hace lo mismo con el
+escritorio. `tests/test-jaula.sh` lo demuestra por medición: una prueba
+deliberadamente mal escrita por cada vía falla en voz alta, con un canario
+fuera de la jaula que delataría cualquier ejecución real. En producción
+`VITALS_JAIL` no existe y no cambia nada.
 
 ## Contribuir
 
