@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # claude-vitals — statusline de Claude Code.
-# Muestra: semáforo de actividad, modelo, contexto, costo de la sesión y rama git.
+# Muestra: semáforo de actividad, modelo, contexto, costo de la sesión (y su
+# ritmo por hora), límite de uso de 5 h y rama git, con un color por segmento.
 # Módulos configurables en ~/.claude/vitals.conf (ver vitals.conf.example).
 # Also forwards data to spacecake if running inside a spacecake terminal.
 
@@ -14,8 +15,15 @@ configDir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 : "${VITALS_SEMAFORO:=1}"
 : "${VITALS_MODEL:=1}"
 : "${VITALS_CTX:=1}"
+: "${VITALS_CTX_WARN:=60}"
 : "${VITALS_CTX_ALERT:=80}"
+: "${VITALS_CTX_BAR:=1}"
 : "${VITALS_COST:=1}"
+: "${VITALS_COST_RATE:=1}"
+: "${VITALS_LIMITS:=1}"
+: "${VITALS_LIMITS_WARN:=60}"
+: "${VITALS_LIMITS_ALERT:=80}"
+: "${VITALS_COLOR:=1}"
 : "${VITALS_GIT:=1}"
 : "${VITALS_GIT_CACHE_SECS:=10}"
 : "${VITALS_IDLE_TIME:=1}"
@@ -51,15 +59,30 @@ if [ -n "${SPACECAKE_TERMINAL}" ]; then
 fi
 
 # ---- Extraer todos los campos en una sola pasada de jq ----
-IFS=$'\t' read -r model used remaining session_id cost cwd <<EOF
+# ESTE es el único sitio que sabe cómo se llaman los campos del payload: si
+# Claude Code renombra alguno (los de rate_limits son los más nuevos), se ajusta
+# aquí y nada más. Para añadir el límite semanal bastan dos líneas gemelas con
+# `seven_day` y sus dos variables en el `read`.
+# `read` con IFS=tab colapsa los tabuladores seguidos, así que un campo vacío
+# correría a todos los que le siguen: por eso cada ausente se rellena con "-".
+# El `map` final extiende la regla a lo que `//` no cubre —una cadena vacía, un
+# objeto donde se esperaba un número—, que también llegaría vacío o tumbaría el
+# @tsv entero. Los de rate_limits van entre `(...)?` porque no vienen siempre
+# (uso por API, o antes de la primera respuesta) y, si un día cambian de forma,
+# no deben poder llevarse por delante al resto de la línea.
+IFS=$'\t' read -r model used remaining session_id cost cwd dur_ms lim5_pct lim5_reset <<EOF
 $(echo "$input" | jq -r '[
   (.model.display_name // "Unknown model"),
   (.context_window.used_percentage // "-"),
   (.context_window.remaining_percentage // "-"),
   (.session_id // "-"),
   (.cost.total_cost_usd // "-"),
-  (.workspace.current_dir // .cwd // "-")
-] | @tsv')
+  (.workspace.current_dir // .cwd // "-"),
+  (.cost.total_duration_ms // "-"),
+  ((.rate_limits.five_hour.used_percentage)? // "-"),
+  ((.rate_limits.five_hour.resets_at)? // "-")
+] | map(if type == "number" or (type == "string" and . != "") then . else "-" end)
+  | @tsv')
 EOF
 
 now=$(date +%s)
@@ -74,6 +97,81 @@ fmt_age() { # segundos -> "45s" / "12m" / "1h05m" / "16d04h"
   elif [ "$s" -lt 3600 ]; then printf '%dm' "$((s / 60))"
   elif [ "$s" -lt 172800 ]; then printf '%dh%02dm' "$((s / 3600))" "$(((s % 3600) / 60))"
   else printf '%dd%02dh' "$((s / 86400))" "$(((s % 86400) / 3600))"
+  fi
+}
+
+# ---- Umbrales y colores ----
+# Todo lo de esta sección es asignación y concatenación: la statusline corre
+# cada segundo en cada sesión, así que pintar no puede costar ni un proceso
+# (ni un `$(...)`, que ya es un fork).
+
+# Deja en la variable $1 un entero entre 0 y $3, o el default $2 si traía otra
+# cosa. Los umbrales van a un `[ -ge ]` y los colores dentro de una secuencia de
+# escape: un valor con basura sería un error por stderr cada segundo en el
+# primer caso y una línea corrompida en el segundo.
+sl_num() { # $1 = nombre de la variable  $2 = default  $3 = máximo
+  local v="${!1}"
+  case "$v" in '' | *[!0-9]* | ??????*) v=$2 ;; esac
+  v=$((10#$v))
+  [ "$v" -le "$3" ] || v=$2
+  printf -v "$1" '%s' "$v"
+}
+sl_num VITALS_CTX_WARN 60 999
+sl_num VITALS_CTX_ALERT 80 999
+sl_num VITALS_LIMITS_WARN 60 999
+sl_num VITALS_LIMITS_ALERT 80 999
+
+# Paleta: tonos pastel de la de 256 colores, todos claros. Tienen que leerse
+# sobre un fondo oscuro normal Y sobre los tres con que vitals pinta la ventana
+# (rojo 4a1015, verde 0f2a18, ámbar 2e2408): cada uno guarda al menos 7:1 de
+# contraste con los cuatro, y el separador 3.4:1, que es tenue pero no se pierde.
+# Ninguno es rojo ni amarillo puro, ni va en negrita: eso queda reservado a las
+# alertas (ctx alto, STOP, gate, 3IA ✗), que así siguen siendo lo único que
+# grita. Con VITALS_COLOR=0 las variables quedan vacías y la misma
+# concatenación de abajo produce la línea sin color de siempre; las alertas
+# conservan su rojo, que ya existía antes de la paleta.
+# NO_COLOR (https://no-color.org) no vacía equivale a VITALS_COLOR=0.
+[ -n "${NO_COLOR:-}" ] && VITALS_COLOR=0
+c_model="" c_ok="" c_warn="" c_cost="" c_git="" c_audit="" c_ai="" c_rc="" c_sep="" rst=""
+sep="  |  "
+if [ "$VITALS_COLOR" = 1 ]; then
+  # Cada color se puede cambiar con su VITALS_C_* (número de la paleta de 256).
+  sl_color() { # $1 = variable destino  $2 = variable de configuración  $3 = default
+    sl_num "$2" "$3" 255
+    printf -v "$1" '\033[38;5;%dm' "${!2}"
+  }
+  sl_color c_model VITALS_C_MODEL 117   # azul cielo
+  sl_color c_ok    VITALS_C_OK    115   # verde menta: contexto y límite holgados
+  sl_color c_warn  VITALS_C_WARN  215   # durazno: entre el aviso y la alerta
+  sl_color c_cost  VITALS_C_COST  186   # caqui claro
+  sl_color c_git   VITALS_C_GIT   183   # lavanda
+  sl_color c_audit VITALS_C_AUDIT 152   # cian pálido
+  sl_color c_ai    VITALS_C_AI    151   # verde pálido
+  sl_color c_rc    VITALS_C_RC    146   # lila grisáceo
+  sl_color c_sep   VITALS_C_SEP   243   # gris tenue
+  rst=$'\033[0m'
+  sep="  ${c_sep}|${rst}  "
+fi
+
+# Los tres niveles que comparten el contexto y el límite de uso: holgado,
+# aviso y alerta. La alerta es la de siempre —rojo negrita con ⚠— y no depende
+# de VITALS_COLOR. Deja el segmento ya pintado en $seg (una variable y no un
+# `$(...)`, por lo dicho arriba).
+sl_level() { # $1 = texto  $2 = % usado  $3 = umbral de aviso  $4 = umbral de alerta
+  if [ "$2" -ge "$4" ]; then seg=$'\033[1;31m'"$1 ⚠"$'\033[0m'
+  elif [ "$2" -ge "$3" ]; then seg="${c_warn}$1${rst}"
+  else seg="${c_ok}$1${rst}"
+  fi
+}
+
+# Tiempo que falta, en $left_txt. No se usa fmt_age por dos razones: imprime, y
+# capturarlo sería un fork por refresco; y por debajo del minuto daría segundos,
+# que en una cuenta atrás que se mira de reojo solo son parpadeo.
+sl_left() { # $1 = segundos
+  if [ "$1" -lt 60 ]; then left_txt="<1m"
+  elif [ "$1" -lt 3600 ]; then printf -v left_txt '%dm' "$(($1 / 60))"
+  elif [ "$1" -lt 172800 ]; then printf -v left_txt '%dh%02dm' "$(($1 / 3600))" "$((($1 % 3600) / 60))"
+  else printf -v left_txt '%dd%02dh' "$(($1 / 86400))" "$((($1 % 86400) / 3600))"
   fi
 }
 
@@ -169,26 +267,92 @@ $(basename "$cwd")" && : >"$bmark"
 fi
 
 # ---- Modelo ----
-[ "$VITALS_MODEL" = 1 ] && parts+=("$model")
+[ "$VITALS_MODEL" = 1 ] && parts+=("${c_model}${model}${rst}")
 
-# ---- Contexto, en rojo a partir de VITALS_CTX_ALERT% usado ----
+# ---- Contexto: barra + % usado, en tres niveles ----
+# Menta por debajo de VITALS_CTX_WARN, durazno hasta VITALS_CTX_ALERT y, desde
+# ahí, rojo negrita con ⚠. La barra dice de un vistazo lo que antes pedía leer
+# dos números, y no lleva el "|" del texto viejo, que se confundía con los
+# separadores. VITALS_CTX_BAR=0 devuelve ese texto.
+# Las barras van precalculadas en un arreglo y no como recorte de una cadena:
+# ${s:0:n} cuenta bytes o caracteres según el locale, y el de la statusline es
+# el que herede de quien lanzó a Claude Code.
 if [ "$VITALS_CTX" = 1 ]; then
   if [ "$remaining" != "-" ]; then
-    remaining_int=$(printf "%.0f" "$remaining")
-    used_int=$(printf "%.0f" "$used")
-    ctx_part="ctx ${used_int}% used | ${remaining_int}% left"
-    if [ "$used_int" -ge "$VITALS_CTX_ALERT" ]; then
-      ctx_part=$'\033[1;31m'"${ctx_part} ⚠"$'\033[0m'
+    printf -v remaining_int '%.0f' "$remaining"
+    printf -v used_int '%.0f' "$used"
+    if [ "$VITALS_CTX_BAR" = 1 ]; then
+      bars=(▱▱▱▱▱▱▱▱▱▱ ▰▱▱▱▱▱▱▱▱▱ ▰▰▱▱▱▱▱▱▱▱ ▰▰▰▱▱▱▱▱▱▱ ▰▰▰▰▱▱▱▱▱▱ ▰▰▰▰▰▱▱▱▱▱
+            ▰▰▰▰▰▰▱▱▱▱ ▰▰▰▰▰▰▰▱▱▱ ▰▰▰▰▰▰▰▰▱▱ ▰▰▰▰▰▰▰▰▰▱ ▰▰▰▰▰▰▰▰▰▰)
+      # Hacia arriba: cualquier uso enciende ya una celda, y la barra solo
+      # queda vacía con 0 %.
+      cells=$(((used_int + 9) / 10))
+      [ "$cells" -lt 0 ] && cells=0
+      [ "$cells" -gt 10 ] && cells=10
+      ctx_part="ctx ${bars[$cells]} ${used_int}%"
+    else
+      ctx_part="ctx ${used_int}% used | ${remaining_int}% left"
     fi
+    sl_level "$ctx_part" "$used_int" "$VITALS_CTX_WARN" "$VITALS_CTX_ALERT"
+    parts+=("$seg")
   else
-    ctx_part="ctx --"
+    parts+=("${c_ok}ctx --${rst}")
   fi
-  parts+=("$ctx_part")
 fi
 
-# ---- Costo de la sesión ----
+# ---- Costo de la sesión, y a qué ritmo va ----
+# El ritmo es costo / duración de reloj de la sesión (cost.total_duration_ms).
+# Por debajo de 5 minutos no se muestra: el cociente de dos números pequeños es
+# ruido (un primer turno de $0.30 en 20 s saldría como "$54/h").
+# Aritmética entera en centavos: los dígitos se sacan del "$1.50" ya
+# formateado, así que no hace falta ni bc ni otro campo de jq.
 if [ "$VITALS_COST" = 1 ] && [ "$cost" != "-" ]; then
-  cost_part=$(printf '$%.2f' "$cost" 2>/dev/null) && parts+=("$cost_part")
+  if printf -v cost_part '$%.2f' "$cost" 2>/dev/null; then
+    dur_ms=${dur_ms%%.*}
+    case "$dur_ms" in '' | *[!0-9]* | ????????????????*) dur_ms=0 ;; esac
+    dur_ms=$((10#$dur_ms))
+    cents=${cost_part//[!0-9]/}
+    case "$cost_part" in *-*) cents="" ;; esac
+    if [ "$VITALS_COST_RATE" = 1 ] && [ "$dur_ms" -ge 300000 ] &&
+       [ -n "$cents" ] && [ "${#cents}" -le 9 ]; then
+      rate=$(((10#$cents * 3600000 + dur_ms / 2) / dur_ms))
+      printf -v rate_txt '$%d.%02d' "$((rate / 100))" "$((rate % 100))"
+      cost_part+=" (${rate_txt}/h)"
+    fi
+    parts+=("${c_cost}${cost_part}${rst}")
+  fi
+fi
+
+# ---- Límite de uso de 5 h (cuentas de suscripción) ----
+# "5h 34% ↻1h20m": cuánto de la ventana de 5 horas va gastado y cuánto falta
+# para que se reinicie, en los mismos tres niveles que el contexto. Claude Code
+# solo manda rate_limits con suscripción y después de la primera respuesta: sin
+# el porcentaje no se muestra nada, que es mejor que un "5h --" permanente para
+# quien usa la API.
+# resets_at se trata como dato ajeno: vacío, no numérico, en el pasado o a más
+# de 8 días (ninguna ventana dura tanto; sería otra unidad, p. ej. milisegundos)
+# deja el porcentaje sin cuenta atrás en vez de inventar una.
+if [ "$VITALS_LIMITS" = 1 ]; then
+  case "$lim5_pct" in
+    '' | *[!0-9.]* | .* | *.*.* | ????????????????*) : ;;
+    *)
+      printf -v lim_int '%.0f' "$lim5_pct"
+      lim_part="5h ${lim_int}%"
+      lim5_reset=${lim5_reset%%.*}
+      case "$lim5_reset" in
+        '' | *[!0-9]* | ????????????????*) : ;;
+        *)
+          left=$((10#$lim5_reset - now))
+          if [ "$left" -gt 0 ] && [ "$left" -le 691200 ]; then
+            sl_left "$left"
+            lim_part+=" ↻${left_txt}"
+          fi
+          ;;
+      esac
+      sl_level "$lim_part" "$lim_int" "$VITALS_LIMITS_WARN" "$VITALS_LIMITS_ALERT"
+      parts+=("$seg")
+      ;;
+  esac
 fi
 
 # ---- Rama git + '*' si hay cambios sin commitear ----
@@ -207,7 +371,7 @@ if [ "$VITALS_GIT" = 1 ] && [ -d "$cwd" ]; then
     fi
     mkdir -p "$state_dir" && printf '%s' "$git_part" >"$gcache"
   fi
-  [ -n "$git_part" ] && parts+=("$git_part")
+  [ -n "$git_part" ] && parts+=("${c_git}${git_part}${rst}")
 fi
 
 # ---- tri-audit: fase actual de la auditoría 3-IA del workspace, si hay una ----
@@ -224,8 +388,8 @@ if [ "$VITALS_AUDIT" = 1 ] && [ -d "$cwd" ] && type vitals_audit_badge >/dev/nul
     "") : ;;
     STOP*)   parts+=($'\033[1;31m'"⚖ $badge"$'\033[0m') ;;
     *gate*)  parts+=($'\033[1;33m'"⚖ $badge"$'\033[0m') ;;
-    OK)      parts+=("⚖ ✓") ;;
-    *)       parts+=("⚖ $badge") ;;
+    OK)      parts+=("${c_audit}⚖ ✓${rst}") ;;
+    *)       parts+=("${c_audit}⚖ ${badge}${rst}") ;;
   esac
 fi
 
@@ -268,7 +432,7 @@ if [ "$VITALS_AI_BADGE" = 1 ] && [ -f "$libfile" ]; then
   fi
   if [ -f "$ai_cache" ]; then
     if [ -z "$ai_fails" ]; then
-      parts+=("3IA ✓")
+      parts+=("${c_ai}3IA ✓${rst}")
     else
       parts+=($'\033[1;31m'"3IA ✗ ${ai_fails% }"$'\033[0m')
     fi
@@ -279,7 +443,7 @@ fi
 # subprocesos de la statusline solo mientras el bridge está conectado (v2.1.199+).
 # CLAUDE_CODE_REMOTE_SESSION_ID es el equivalente en sesiones cloud.
 if [ "$VITALS_RC" = 1 ] && { [ -n "$CLAUDE_CODE_BRIDGE_SESSION_ID" ] || [ -n "$CLAUDE_CODE_REMOTE_SESSION_ID" ]; }; then
-  parts+=("📡 rc")
+  parts+=("${c_rc}📡 rc${rst}")
 fi
 
 # ---- Telemetría al sidebar de herdr -----------------------------------------
@@ -326,9 +490,10 @@ if [ "$VITALS_HERDR_METADATA" = 1 ] && type vitals_herdr >/dev/null 2>&1 &&
 fi
 
 # ---- Armar la línea ----
+# Sin salto de línea final, y con el separador ya pintado (o no) en $sep.
 out=""
 for p in "${parts[@]}"; do
-  [ -n "$out" ] && out+="  |  "
+  [ -n "$out" ] && out+="$sep"
   out+="$p"
 done
 printf '%s' "$out"

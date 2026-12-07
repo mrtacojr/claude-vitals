@@ -5,13 +5,35 @@
 ## Módulos de la statusline (1 = on, 0 = off)
 #VITALS_SEMAFORO=1        # 🟢/🟡/🔴 por sesión
 #VITALS_MODEL=1           # nombre del modelo
-#VITALS_CTX=1             # % de contexto usado/restante
+#VITALS_CTX=1             # contexto usado: barra + %
+#VITALS_CTX_BAR=1         # 0 = sin barra, el texto anterior: "ctx 12% used | 88% left"
 #VITALS_COST=1            # costo acumulado de la sesión en USD
+#VITALS_COST_RATE=1       # añadir el ritmo por hora: "$1.50 ($0.42/h)". Solo aparece cuando
+                          # la sesión lleva más de 5 minutos; antes el cociente es ruido
+#VITALS_LIMITS=1          # límite de uso de 5 h de la suscripción: "5h 34% ↻1h20m" (% gastado
+                          # y tiempo hasta el reinicio). Si Claude Code no manda el dato
+                          # (uso por API, o antes de la primera respuesta) no se muestra nada
 #VITALS_GIT=1             # rama git del workspace, con * si hay cambios
 #VITALS_IDLE_TIME=1       # cuánto lleva detenida/esperando la sesión
 #VITALS_RC=1              # 📡 al final de la línea si Remote Control está conectado
 #VITALS_AUDIT=1           # ⚖ fase de la auditoría tri-audit del proyecto (.audit/estado.md)
 #VITALS_AUDIT_CACHE_SECS=15 # cada cuántos segundos re-leer estado.md
+
+## Colores de la statusline
+#VITALS_COLOR=1           # un tono por segmento. 0 = sin color salvo las alertas en rojo/amarillo,
+                          # como antes. Una NO_COLOR no vacía en el entorno hace lo mismo
+# Número (0-255) de la paleta de 256 colores para cada segmento. Los defaults se
+# leen bien sobre fondo oscuro y sobre los tres fondos de ventana de abajo; si
+# los cambias, evita rojos y amarillos, que son los de las alertas.
+#VITALS_C_MODEL=117       # modelo (azul cielo)
+#VITALS_C_OK=115          # contexto y límite por debajo del aviso (verde menta)
+#VITALS_C_WARN=215        # contexto y límite entre el aviso y la alerta (durazno)
+#VITALS_C_COST=186        # costo (caqui claro)
+#VITALS_C_GIT=183         # rama git (lavanda)
+#VITALS_C_AUDIT=152       # ⚖ auditoría (cian pálido)
+#VITALS_C_AI=151          # 3IA ✓ (verde pálido)
+#VITALS_C_RC=146          # 📡 rc (lila grisáceo)
+#VITALS_C_SEP=243         # separadores | (gris tenue)
 
 ## Señales visuales de la ventana (para encontrarla entre muchas)
 #VITALS_WINDOW_BG=1       # pintar el fondo COMPLETO de la ventana según el estado
@@ -23,7 +45,10 @@
 #VITALS_ATTENTION=once    # rebote del Dock: once | yes (hasta que mires) | fireworks | no
 
 ## Umbrales y tiempos
-#VITALS_CTX_ALERT=80      # % de contexto usado a partir del cual se pinta rojo
+#VITALS_CTX_WARN=60       # % de contexto usado a partir del cual pasa de menta a durazno
+#VITALS_CTX_ALERT=80      # % de contexto usado a partir del cual se pinta rojo con ⚠
+#VITALS_LIMITS_WARN=60    # lo mismo para el % gastado del límite de 5 h
+#VITALS_LIMITS_ALERT=80
 #VITALS_GIT_CACHE_SECS=10 # cada cuántos segundos re-consultar git
 #VITALS_STALE_HOURS=12    # antigüedad tras la cual se descarta un estado sin PID registrado
 #VITALS_GC_INTERVAL=60    # segundos mínimos entre dos recolecciones de basura del hook

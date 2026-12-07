@@ -12,12 +12,29 @@ Con treinta ventanas abiertas repartidas en varios Spaces, un ícono en la statu
 
 - **Semáforo de actividad**: 🟢 parpadeando = trabajando · 🔴 parpadeando = **esperando tu respuesta** (permiso o pregunta) · 🟡 = detenida, con el tiempo que lleva así (`🟡 25m`)
 - **Modelo** en uso
-- **Contexto** usado/restante — se pinta **rojo con ⚠** al superar el umbral (default 80%)
-- **Costo** acumulado de la sesión en USD
+- **Contexto** como barra de 10 celdas + % usado, en tres niveles: `ctx ▰▰▱▱▱▱▱▱▱▱ 12%` en verde menta, durazno a partir de `VITALS_CTX_WARN` (default 60%) y **rojo con ⚠** a partir de `VITALS_CTX_ALERT` (default 80%). La barra redondea hacia arriba: cualquier uso enciende una celda. `VITALS_CTX_BAR=0` devuelve el texto anterior (`ctx 12% used | 88% left`)
+- **Costo** acumulado de la sesión en USD, con su ritmo por hora: `$1.50 ($0.42/h)`. El ritmo es costo entre duración de reloj de la sesión y solo aparece pasados 5 minutos (antes el cociente es ruido). `VITALS_COST_RATE=0` lo quita
+- **Límite de uso de 5 h**: `5h 34% ↻1h20m` — porcentaje gastado de la ventana de 5 horas de tu suscripción y tiempo hasta que se reinicia, en los mismos tres niveles que el contexto (`VITALS_LIMITS_WARN`/`VITALS_LIMITS_ALERT`, default 60/80). Claude Code solo manda ese dato con cuentas de suscripción y tras la primera respuesta: sin él no se muestra nada. `VITALS_LIMITS=0` lo apaga
 - **Rama git** del workspace, con `*` si hay cambios sin commitear
 - **📡 Remote Control**: aparece al final de la línea mientras la sesión está conectada a claude.ai (vía `CLAUDE_CODE_BRIDGE_SESSION_ID`, requiere Claude Code ≥ 2.1.199)
 - **3IA ✓/✗**: salud de las cuentas de IA de tri-audit, sin costo por refresco: la statusline solo muestra el cache del último `vitals ai --live`, y cuando tiene más de `VITALS_AI_TTL_HOURS` (default 5h) dispara **un** re-chequeo en background con candado compartido entre todas las sesiones. Si una IA falló, sale en rojo con su nombre: `3IA ✗ codex`. Un cache **con fallos** caduca antes: se vuelve a probar a los `VITALS_AI_RETRY_MINUTES` (default 15) en vez de a las 5 h, para que un tropiezo pasajero de la sonda no deje el badge en rojo toda la tarde; el porqué del rojo lo dice `vitals ai`
 - **⚖ tri-audit**: si el proyecto tiene una auditoría tri-audit activa — una metodología de auditoría multi-IA por fases que registra su avance en `.audit/estado.md`, muestra la fase en curso: `⚖ F4` (fase 4 pendiente), `⚖ F2↺` (ciclo de REWORK), `⚖ F7 gate` en amarillo (pausada esperando tu decisión pre-deploy), `⚖ STOP F4` en rojo (stop condition), `⚖ ✓` (iteración completa). También aparece en el CLI `vitals`. Sin `.audit/` no muestra nada
+
+Cada segmento va en su propio tono pastel de la paleta de 256 colores, con los separadores en gris tenue:
+
+| Segmento | Color | Variable |
+|---|---|---|
+| modelo | 117 azul cielo | `VITALS_C_MODEL` |
+| contexto y límite, holgados | 115 verde menta | `VITALS_C_OK` |
+| contexto y límite, en aviso | 215 durazno | `VITALS_C_WARN` |
+| costo | 186 caqui claro | `VITALS_C_COST` |
+| rama git | 183 lavanda | `VITALS_C_GIT` |
+| ⚖ auditoría | 152 cian pálido | `VITALS_C_AUDIT` |
+| 3IA ✓ | 151 verde pálido | `VITALS_C_AI` |
+| 📡 rc | 146 lila grisáceo | `VITALS_C_RC` |
+| separadores | 243 gris | `VITALS_C_SEP` |
+
+Están elegidos para leerse igual sobre un fondo oscuro normal que sobre los tres con que vitals pinta la ventana (abajo): todos guardan al menos 7:1 de contraste con los cuatro. Ninguno es rojo ni amarillo puro ni va en negrita, que queda reservado a las alertas (contexto o límite altos, `⚖ STOP`, `⚖ … gate`, `3IA ✗`): siguen siendo lo único que grita. `VITALS_COLOR=0` —o una `NO_COLOR` no vacía— deja la línea sin color salvo esas alertas, como era antes.
 
 **La ventana entera cambia de color según el estado:**
 
@@ -146,7 +163,7 @@ Debe salir con `exit=0`, una primera línea con el contador y una línea por ses
 
 Tres piezas:
 
-1. **`vitals.sh`** (statusline): Claude Code invoca el comando configurado en `statusLine` de `~/.claude/settings.json` en cada refresco, pasándole un JSON por stdin (modelo, ventana de contexto, costo, session_id, workspace...). Con `refreshInterval: 1` se re-ejecuta cada segundo, lo que permite el parpadeo y el conteo de tiempo detenido. La consulta a git se cachea unos segundos para no castigar repos grandes.
+1. **`vitals.sh`** (statusline): Claude Code invoca el comando configurado en `statusLine` de `~/.claude/settings.json` en cada refresco, pasándole un JSON por stdin (modelo, ventana de contexto, costo, límites de uso, session_id, workspace...). Con `refreshInterval: 1` se re-ejecuta cada segundo, lo que permite el parpadeo y el conteo de tiempo detenido. La consulta a git se cachea unos segundos para no castigar repos grandes.
 
 2. **`vitals-hook.sh`** (hooks): invocado en los eventos del ciclo de vida de cada sesión. Escribe el estado en `~/.claude/vitals-state/<session_id>` (línea 1: estado · 2: directorio del proyecto · 3: identidad de la ventana —el `pane_id` de herdr si la sesión vive en un panel, el UUID de iTerm2 si no— que es lo que permite `vitals go` · 4: PID de `claude`, que es lo que distingue una sesión viva de una terminal cerrada · 5: marca de formato, que dice que el estado lo escribió código que clasifica por `notification_type`; un archivo sin la marca lo dejó una versión anterior y su `waiting` se trata como sospechoso, no como palabra santa), pinta las señales visuales y dispara la notificación de macOS:
    - `UserPromptSubmit` / `PostToolUse` → `working` (verde)
@@ -299,6 +316,10 @@ Algunas que no se explican solas:
 
 | Variable | Default | Qué hace |
 |---|---|---|
+| `VITALS_COLOR` | `1` | Color por segmento en la statusline. `0` = solo las alertas en rojo/amarillo. `NO_COLOR` no vacía hace lo mismo |
+| `VITALS_C_MODEL`, `VITALS_C_OK`, … | ver tabla de arriba | Número (0–255) de la paleta de 256 colores para cada segmento. Un valor que no sea un número en ese rango se ignora |
+| `VITALS_CTX_WARN` / `VITALS_CTX_ALERT` | `60` / `80` | % de contexto usado a partir del cual el segmento pasa a durazno / a rojo con ⚠ |
+| `VITALS_LIMITS_WARN` / `VITALS_LIMITS_ALERT` | `60` / `80` | Lo mismo para el % gastado del límite de 5 h |
 | `VITALS_AI_TTL_HOURS` | `5` | Edad del cache del badge 3IA a partir de la cual la statusline lanza un re-chequeo en background |
 | `VITALS_AI_RETRY_MINUTES` | `15` | Lo mismo, pero cuando el cache trae algún fallo. `0` = no adelantar el re-chequeo |
 | `VITALS_AI_RETRY_WAIT` | `3` | Segundos de pausa antes del reintento de una IA que falló en `vitals ai --live`. `0` = reintentar de inmediato |
