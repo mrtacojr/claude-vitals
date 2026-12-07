@@ -16,20 +16,38 @@
 # Instalación: enlázalo a la carpeta de plugins de SwiftBar, p.ej.
 #   ln -sf "$(pwd)/menubar/vitals.5s.sh" ~/.swiftbar/vitals.5s.sh
 
-self="$0"; [ -L "$self" ] && self="$(readlink "$self")"
-VITALS="$(cd "$(dirname "$self")/.." && pwd)/vitals"
+# El plugin vive enlazado desde la carpeta de SwiftBar. Un enlace relativo se
+# resuelve contra el directorio del enlace, no contra el cwd: SwiftBar no
+# promete desde dónde lanza el plugin.
+self="$0"
+if [ -L "$self" ]; then
+  link=$(readlink "$self")
+  case "$link" in
+    /*) self="$link" ;;
+    *)  self="$(dirname "$self")/$link" ;;
+  esac
+fi
+root=$(cd "$(dirname "$self")/.." 2>/dev/null && pwd)
+VITALS="$root/vitals"
 
-# A partir de 48 h se pasa a días: "388h23m" obliga a dividir de cabeza, y a
-# esa escala los minutos ya no dicen nada. Hay tres copias de esta función
-# (vitals, vitals.sh y menubar/vitals.5s.sh): si cambias una, cambia las tres.
-fmt_age() { # segundos -> "45s" / "12m" / "1h05m" / "16d04h"
-  local s=$1
-  if [ "$s" -lt 60 ]; then printf '%ds' "$s"
-  elif [ "$s" -lt 3600 ]; then printf '%dm' "$((s / 60))"
-  elif [ "$s" -lt 172800 ]; then printf '%dh%02dm' "$((s / 3600))" "$(((s % 3600) / 60))"
-  else printf '%dd%02dh' "$((s / 86400))" "$(((s % 86400) / 3600))"
-  fi
-}
+# La librería se carga solo por vitals_fmt_age, que antes estaba copiada aquí.
+# Cargarla es seguro en el entorno mínimo de SwiftBar: el archivo solo define
+# funciones y una constante, no ejecuta nada ni depende del PATH. Y no añade un
+# modo de fallo nuevo: `vitals` ya se niega a correr sin ella, así que una
+# instalación a la que le falte dejaba la barra diciendo «Sin sesiones» —que es
+# mentira— y ahora lo dice. Sale con 0 a propósito: un plugin que sale con
+# error hace que SwiftBar pinte su propio aviso genérico encima de este.
+libfile="$root/vitals-lib.sh"
+# shellcheck source=/dev/null
+[ -n "$root" ] && [ -f "$libfile" ] && . "$libfile"
+if ! type vitals_fmt_age >/dev/null 2>&1; then
+  echo "⚠ vitals | color=red"
+  echo "---"
+  echo "claude-vitals: no puedo cargar vitals-lib.sh"
+  echo "Lo busqué en: ${libfile} | size=11 color=gray"
+  echo "Refrescar | refresh=true"
+  exit 0
+fi
 
 # Se cambia el tabulador por 0x1F antes de leer: `read` con IFS=tab colapsa
 # tabuladores seguidos, así que una sesión sin badge de auditoría (o sin
@@ -77,7 +95,7 @@ while IFS=$'\037' read -r state proj secs uuid badge; do
     working) icon="🟢"; color="" ;;
     *)       icon="🟡"; color="" ;;
   esac
-  label="$icon $proj · $(fmt_age "$secs")"
+  label="$icon $proj · $(vitals_fmt_age "$secs")"
   # mismo criterio que el CLI: "OK" es una iteración de tri-audit completa
   case "$badge" in
     "") : ;;

@@ -230,7 +230,9 @@ signals_clear() { # devuelve la ventana a su color de perfil y quita el badge
 }
 
 case "$event" in
-  UserPromptSubmit|PostToolUse)
+  UserPromptSubmit|PostToolUse|PostToolUseFailure)
+    # PostToolUseFailure solo llega si está registrado en settings.json; ver
+    # vitals_herdr_state para por qué cuenta igual que PostToolUse.
     set_state working
     tab_color 0 190 70
     signals_sync working
@@ -287,6 +289,16 @@ case "$event" in
     # sigue esperando (evita ruido cuando respondes de inmediato). Y solo si el
     # estado resultante es `waiting`: no hay una segunda lista de tipos que
     # mantener, se cuelga del mismo mapeo, así que un `idle_prompt` ya no suena.
+    #
+    # Límite conocido, y sin arreglo limpio: "sigue en waiting" no es lo mismo
+    # que "sigue sin contestar". Claude Code no emite ningún evento cuando
+    # apruebas o niegas el diálogo (PreToolUse y PermissionRequest van ANTES;
+    # lo siguiente es PostToolUse/PostToolUseFailure, al TERMINAR la
+    # herramienta). Si contestas dentro de este plazo y la herramienta tarda
+    # más que lo que queda de él, el aviso suena igual, y el rojo dura hasta
+    # que la herramienta acaba. Revisado contra la documentación de hooks el
+    # 2026-12-07 (Claude Code 2.1.337): no hay dato fiable del que colgarlo, y
+    # una heurística aquí cambiaría un aviso de más por uno de menos.
     if [ "$VITALS_NOTIFY" = 1 ] && [ "$nstate" = waiting ] &&
        command -v osascript >/dev/null 2>&1; then
       body="${msg:-Claude espera tu respuesta}"

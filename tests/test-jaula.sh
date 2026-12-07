@@ -20,6 +20,8 @@
 # (rc 97, "JAULA" en el log o en stderr) y el canario debe quedar callado.
 # R9 y R10 son el control positivo: el mismo embudo sí entrega el tráfico a
 # los dobles de la jaula, así que la trampa no bloquea las pruebas legítimas.
+# R11 y R12 vigilan al propio doble de osascript: que siga registrando el
+# script que llega por stdin, y que no lea un stdin que nadie le mandó.
 
 set -u
 cd "$(dirname "$0")" || exit 1
@@ -173,6 +175,51 @@ vt_assert_eq "R10: el estado quedó waiting" "waiting" \
   "$(sed -n 1p "$(vt_state_dir)/s10" 2>/dev/null)"
 vt_assert_contains "R10: el comando de notificación quedó registrado, no disparado" \
   "display notification" "$(cat "$VT_JAIL/osascript-calls.log" 2>/dev/null)"
+vt_rmjail
+
+# ---- R11: el script que va por stdin (`osascript - uuid`) queda registrado ---
+# Es lo que el doble no puede dejar de verificar: `vitals go` a una sesión de
+# iTerm2 manda el AppleScript por un heredoc, y lo que se comprueba es ese
+# texto construido, nunca su efecto.
+vt_mkjail
+mkdir -p "$VT_JAIL/proj/r11"
+vt_state_legacy s11 idle "$VT_JAIL/proj/r11" "$uuid_falso" "$$"
+out=$("$vt_root/vitals" go "$uuid_falso" 2>&1); rc=$?
+log=$(cat "$VT_JAIL/osascript-calls.log" 2>/dev/null)
+vt_assert_eq       "R11: vitals go a iTerm2 termina bien contra el doble" "0" "$rc"
+vt_assert_contains "R11: el doble recibió «-» y el uuid como argumentos" \
+  "osascript - $uuid_falso" "$log"
+vt_assert_contains "R11: ...y registró el script que llegó por stdin" \
+  "if (id of s) is target then" "$log"
+vt_rmjail
+
+# ---- R12: el doble no lee un stdin que nadie le mandó ------------------------
+# El cuelgue real: las pruebas lanzadas con un stdin que no es terminal y nunca
+# da EOF (un socket), y el doble —llamado con `-e`— leyéndolo para siempre. Se
+# reproduce con un FIFO abierto en lectura-escritura por este mismo proceso: al
+# haber siempre un escritor, quien lea de ahí no ve nunca el fin de archivo.
+# El plazo lo pone vitals_wait_to (124 = hubo que matarlo).
+vt_mkjail
+mkfifo "$VT_JAIL/stdin-eterno"
+exec 7<>"$VT_JAIL/stdin-eterno"
+out=$(bash -c '
+  . "$1/vitals-lib.sh"
+  vitals_osascript -e "display notification \"x\"" <&7 >/dev/null 2>&1 &
+  vitals_wait_to $! 60
+  echo "rc=$?"' _ "$vt_root" 2>&1)
+vt_assert_eq "R12: con -e el doble vuelve aunque el stdin no cierre nunca" "rc=0" "$out"
+# El mismo stdin, ahora heredado por un `vitals go` completo: es la llamada
+# exacta que se quedó colgada (el activate de la app dueña de la ventana).
+mkdir -p "$VT_JAIL/proj/r12"
+vt_state_legacy s12 idle "$VT_JAIL/proj/r12" "w9:p2" "$$"
+vt_sidecar s12 "$VT_JAIL/herdr.sock" "iTerm.app" "$VT_JAIL/bin/herdr"
+out=$(bash -c '
+  . "$1/vitals-lib.sh"
+  "$1/vitals" go "w9:p2" <&7 >/dev/null 2>&1 &
+  vitals_wait_to $! 200
+  echo "rc=$?"' _ "$vt_root" 2>&1)
+vt_assert_eq "R12: vitals go a un panel vuelve con ese mismo stdin" "rc=0" "$out"
+exec 7<&-
 vt_rmjail
 
 vt_summary "test-jaula"

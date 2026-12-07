@@ -10,9 +10,14 @@
 #VITALS_COST=1            # costo acumulado de la sesión en USD
 #VITALS_COST_RATE=1       # añadir el ritmo por hora: "$1.50 ($0.42/h)". Solo aparece cuando
                           # la sesión lleva más de 5 minutos; antes el cociente es ruido
-#VITALS_LIMITS=1          # límite de uso de 5 h de la suscripción: "5h 34% ↻1h20m" (% gastado
+#VITALS_LIMITS=1          # límites de uso de la suscripción: "5h 34% ↻1h20m  |  7d 41%" (% gastado
                           # y tiempo hasta el reinicio). Si Claude Code no manda el dato
-                          # (uso por API, o antes de la primera respuesta) no se muestra nada
+                          # (uso por API, o antes de la primera respuesta) no se muestra nada,
+                          # y una ventana cuyo reinicio ya pasó tampoco: es un dato rancio.
+                          # 0 = apaga los dos, el de 5 h y el de 7 días
+#VITALS_LIMITS_WEEK=1     # el de 7 días, justo después del de 5 h. Va compacto: "7d 41%" a secas
+                          # por debajo de VITALS_LIMITS_WARN y, desde ahí, con la cuenta atrás:
+                          # "7d 72% ↻2d03h". 0 = solo el de 5 h
 #VITALS_GIT=1             # rama git del workspace, con * si hay cambios
 #VITALS_IDLE_TIME=1       # cuánto lleva detenida/esperando la sesión
 #VITALS_RC=1              # 📡 al final de la línea si Remote Control está conectado
@@ -47,7 +52,8 @@
 ## Umbrales y tiempos
 #VITALS_CTX_WARN=60       # % de contexto usado a partir del cual pasa de menta a durazno
 #VITALS_CTX_ALERT=80      # % de contexto usado a partir del cual se pinta rojo con ⚠
-#VITALS_LIMITS_WARN=60    # lo mismo para el % gastado del límite de 5 h
+#VITALS_LIMITS_WARN=60    # lo mismo para el % gastado de los límites de 5 h y de 7 días; es también
+                          # el punto desde el que el de 7 días muestra su cuenta atrás
 #VITALS_LIMITS_ALERT=80
 #VITALS_GIT_CACHE_SECS=10 # cada cuántos segundos re-consultar git
 #VITALS_STALE_HOURS=12    # antigüedad tras la cual se descarta un estado sin PID registrado

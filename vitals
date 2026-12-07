@@ -38,18 +38,6 @@ fi
 # shellcheck source=/dev/null
 . "$libfile"
 
-# A partir de 48 h se pasa a días: "388h23m" obliga a dividir de cabeza, y a
-# esa escala los minutos ya no dicen nada. Hay tres copias de esta función
-# (vitals, vitals.sh y menubar/vitals.5s.sh): si cambias una, cambia las tres.
-fmt_age() { # segundos -> "45s" / "12m" / "1h05m" / "16d04h"
-  local s=$1
-  if [ "$s" -lt 60 ]; then printf '%ds' "$s"
-  elif [ "$s" -lt 3600 ]; then printf '%dm' "$((s / 60))"
-  elif [ "$s" -lt 172800 ]; then printf '%dh%02dm' "$((s / 3600))" "$(((s % 3600) / 60))"
-  else printf '%dd%02dh' "$((s / 86400))" "$(((s % 86400) / 3600))"
-  fi
-}
-
 usage() { # la ayuda ES el comentario de cabecera: una sola fuente
   awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$self"
 }
@@ -169,7 +157,7 @@ ai_last() {
     echo "Última prueba real: el cache está vacío (corre: vitals ai --live)"
     return 0
   fi
-  echo "Última prueba real (hace $(fmt_age "$age")):"
+  echo "Última prueba real (hace $(vitals_fmt_age "$age")):"
   for tok in $line1; do
     ia="${tok%%:*}"; rest="${tok#*:}"; st="${rest%%:*}"; dt="${rest#*:}"
     case "$ia" in
@@ -850,7 +838,7 @@ cmd_summary() {
     [ "${#proj}" -gt "$PROJ_W" ] && proj="${proj:0:$((PROJ_W - 1))}…"
     pad=$((PROJ_W - ${#proj}))
     printf '%2d. %s %-11s %s%*s %-7s %s\n' \
-      "$n" "$icon" "$label" "$proj" "$pad" "" "$(fmt_age "$secs")" "$extra"
+      "$n" "$icon" "$label" "$proj" "$pad" "" "$(vitals_fmt_age "$secs")" "$extra"
   done <<<"$rows"
 
   echo
@@ -966,9 +954,9 @@ cmd_go() { # $1 = índice, parte del nombre del proyecto, o vacío
   fi
 
   case "$state" in
-    waiting) echo "→ $proj (esperándote hace $(fmt_age "$secs"))" ;;
+    waiting) echo "→ $proj (esperándote hace $(vitals_fmt_age "$secs"))" ;;
     working) echo "→ $proj (trabajando)" ;;
-    *)       echo "→ $proj (detenida hace $(fmt_age "$secs"))" ;;
+    *)       echo "→ $proj (detenida hace $(vitals_fmt_age "$secs"))" ;;
   esac
 
   # Una identidad con ':' es un panel de herdr; sin ':', una sesión de iTerm2.

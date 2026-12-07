@@ -3,7 +3,8 @@
 # tests/test-cli.sh — el CLI `vitals` y el badge 3IA de la statusline.
 #
 # Lo que esto vigila, por orden:
-#   A  fmt_age: días a partir de 48 h, y las tres copias idénticas
+#   A  vitals_fmt_age: días a partir de 48 h, una sola definición (la de la
+#      librería), y el plugin de barra de menú cargándola sin romperse
 #   B  subcomandos: `help` ayuda, uno desconocido falla en voz alta
 #   C  el listado sin procesos por archivo: líneas vacías o ausentes, cwd con
 #      espacios, el contrato de 5 campos de --porcelain, el recorte del nombre
@@ -49,17 +50,55 @@ for cand in python3 node; do
 done
 
 # ---- A: fmt_age --------------------------------------------------------------
-fn_de() { sed -n '/^fmt_age() {/,/^}/p' "$1"; }
-f_cli=$(fn_de "$vt_root/vitals")
-vt_assert_eq "A: fmt_age de vitals.sh es idéntica a la de vitals" \
-  "$f_cli" "$(fn_de "$vt_root/vitals.sh")"
-vt_assert_eq "A: fmt_age del plugin de barra de menú es idéntica a la de vitals" \
-  "$f_cli" "$(fn_de "$vt_root/menubar/vitals.5s.sh")"
-eval "$f_cli"
-out=""
-for s in 0 59 60 3599 3600 172799 172800 1398180; do out="$out$(fmt_age "$s") "; done
+# La función vive en la librería y en ningún otro sitio. Antes había tres
+# copias y esta prueba vigilaba que fueran idénticas; ahora vigila que no
+# vuelva a haber ninguna.
+edades="0 59 60 3599 3600 172799 172800 1398180"
+esperado="0s 59s 1m 59m 1h00m 47h59m 2d00h 16d04h "
+out=$(bash -c '. "$1/vitals-lib.sh"; for s in $2; do vitals_fmt_age "$s"; printf " "; done' \
+  _ "$vt_root" "$edades")
 vt_assert_eq "A: segundos, minutos, horas, y días desde las 48 h (388h23m → 16d04h)" \
-  "0s 59s 1m 59m 1h00m 47h59m 2d00h 16d04h " "$out"
+  "$esperado" "$out"
+for f in vitals menubar/vitals.5s.sh; do
+  vt_assert_eq "A: $f no define su propia copia de fmt_age" "0" \
+    "$(grep -c '^fmt_age() {' "$vt_root/$f")"
+done
+# vitals.sh todavía trae la suya mientras se integra el cambio. Si sigue ahí,
+# tiene que dar exactamente lo mismo; cuando se quite, esto no tiene nada que
+# comparar y pasa igual.
+f_sl=$(sed -n '/^fmt_age() {/,/^}/p' "$vt_root/vitals.sh")
+if [ -n "$f_sl" ]; then
+  out=$(bash -c 'eval "$1"; for s in $2; do fmt_age "$s"; printf " "; done' _ "$f_sl" "$edades")
+  vt_assert_eq "A: la copia que queda en vitals.sh da byte a byte lo mismo" "$esperado" "$out"
+fi
+
+# El plugin de barra de menú carga la librería. SwiftBar lo ejecuta a través
+# de un enlace y con un entorno mínimo, así que se prueba por las tres puertas:
+# directo, enlace absoluto y enlace relativo lanzado desde otro directorio.
+vt_mkjail
+mkdir -p "$VT_JAIL/proj/mb" "$VT_JAIL/plugins"
+vt_state_v2 mb1 waiting "$VT_JAIL/proj/mb" "$uuid_falso" "$$"
+touch -t "$(date -v-90S +%Y%m%d%H%M.%S)" "$(vt_state_dir)/mb1"
+out=$(bash "$vt_root/menubar/vitals.5s.sh" 2>&1); rc=$?
+vt_assert_eq       "A: el plugin sale con 0" "0" "$rc"
+vt_assert_contains "A: el plugin pinta la antigüedad con vitals_fmt_age" "🔴 mb · 1m" "$out"
+ln -s "$vt_root/menubar/vitals.5s.sh" "$VT_JAIL/plugins/abs.5s.sh"
+out=$(cd / && bash "$VT_JAIL/plugins/abs.5s.sh" 2>&1)
+vt_assert_contains "A: ...también por un enlace absoluto" "🔴 mb · 1m" "$out"
+# Un árbol propio para el enlace relativo: plugins/ y repo/ hermanos.
+mkdir -p "$VT_JAIL/repo/menubar"
+cp "$vt_root/menubar/vitals.5s.sh" "$VT_JAIL/repo/menubar/"
+cp "$vt_root/vitals" "$vt_root/vitals-lib.sh" "$VT_JAIL/repo/"
+ln -s "../repo/menubar/vitals.5s.sh" "$VT_JAIL/plugins/rel.5s.sh"
+out=$(cd / && bash "$VT_JAIL/plugins/rel.5s.sh" 2>&1)
+vt_assert_contains "A: ...y por un enlace relativo, lanzado desde otro directorio" "🔴 mb · 1m" "$out"
+# Sin la librería la barra no se rompe ni miente «Sin sesiones»: lo dice.
+rm -f "$VT_JAIL/repo/vitals-lib.sh"
+out=$(bash "$VT_JAIL/repo/menubar/vitals.5s.sh" 2>&1); rc=$?
+vt_assert_eq           "A: sin vitals-lib.sh el plugin sale con 0 (no rompe la barra)" "0" "$rc"
+vt_assert_contains     "A: ...y dice qué falta" "no puedo cargar vitals-lib.sh" "$out"
+vt_assert_not_contains "A: ...en vez de afirmar que no hay sesiones" "Sin sesiones" "$out"
+vt_rmjail
 
 # ---- B: subcomandos ----------------------------------------------------------
 vt_mkjail

@@ -27,6 +27,16 @@ out=$(bash -c '
   printf "%s|" "$(vitals_state_internal UserPromptSubmit "")"' _ "$vt_root")
 vt_assert_eq "A: permission_prompt→waiting · idle_prompt→idle · desconocido→conservar · prompt→working" \
   "waiting|idle||working|" "$out"
+# Una herramienta que termina, bien o mal, deja la sesión trabajando; y las dos
+# tablas (herdr e interna) lo dicen a la vez porque son una sola.
+out=$(bash -c '
+  . "$1/vitals-lib.sh"
+  for e in PostToolUse PostToolUseFailure; do
+    printf "%s/%s|" "$(vitals_herdr_state "$e" "")" "$(vitals_state_internal "$e" "")"
+  done
+  vitals_herdr_state EventoQueNoExiste "" || printf "rc=%s" "$?"' _ "$vt_root")
+vt_assert_eq "A: PostToolUse y PostToolUseFailure→working; un evento desconocido no tiene estado" \
+  "working/working|working/working|rc=1" "$out"
 vt_rmjail
 
 # ---- B: qué escribe el hook --------------------------------------------------
@@ -59,6 +69,25 @@ vt_state_v2 b5 working "$VT_JAIL/proj/b" "w9:p0" "$$"
 hook b5 Notification tipo_que_no_existe
 vt_assert_eq "B5: tipo desconocido sobre archivo con marca conserva las dos cosas" \
   "working|v2" "$(l15 b5)"
+
+# El permiso se aprobó y el comando falló: PostToolUse no llega (solo corre si
+# la herramienta sale bien), llega PostToolUseFailure. Sin esto el rojo se
+# quedaba puesto hasta la siguiente herramienta que saliera bien.
+hook b6 Notification permission_prompt
+vt_assert_eq "B6: antes del fallo, waiting" "waiting|v2" "$(l15 b6)"
+: >"$VT_JAIL/herdr-calls.log"
+hook b6 PostToolUseFailure ""
+vt_assert_eq "B6: PostToolUseFailure saca la sesión de waiting" "working|v2" "$(l15 b6)"
+vt_assert_contains "B6: ...y a herdr se le reporta working" \
+  "pane report-agent w9:p0 --source vitals --agent claude --state working" \
+  "$(cat "$VT_JAIL/herdr-calls.log" 2>/dev/null)"
+
+# Un evento que el hook no conoce (PreToolUse, PermissionRequest…) no escribe
+# estado: registrar de más en settings.json no puede inventar un «working».
+hook b7 Notification permission_prompt
+hook b7 PermissionRequest ""
+hook b7 PreToolUse ""
+vt_assert_eq "B7: eventos sin fila en la tabla no tocan el estado" "waiting|v2" "$(l15 b7)"
 vt_rmjail
 
 # ---- C: qué escribe la statusline --------------------------------------------

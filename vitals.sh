@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # claude-vitals — statusline de Claude Code.
 # Muestra: semáforo de actividad, modelo, contexto, costo de la sesión (y su
-# ritmo por hora), límite de uso de 5 h y rama git, con un color por segmento.
+# ritmo por hora), límites de uso de 5 h y de 7 días, y rama git, con un color
+# por segmento.
 # Módulos configurables en ~/.claude/vitals.conf (ver vitals.conf.example).
 # Also forwards data to spacecake if running inside a spacecake terminal.
 
@@ -21,6 +22,7 @@ configDir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 : "${VITALS_COST:=1}"
 : "${VITALS_COST_RATE:=1}"
 : "${VITALS_LIMITS:=1}"
+: "${VITALS_LIMITS_WEEK:=1}"
 : "${VITALS_LIMITS_WARN:=60}"
 : "${VITALS_LIMITS_ALERT:=80}"
 : "${VITALS_COLOR:=1}"
@@ -61,8 +63,9 @@ fi
 # ---- Extraer todos los campos en una sola pasada de jq ----
 # ESTE es el único sitio que sabe cómo se llaman los campos del payload: si
 # Claude Code renombra alguno (los de rate_limits son los más nuevos), se ajusta
-# aquí y nada más. Para añadir el límite semanal bastan dos líneas gemelas con
-# `seven_day` y sus dos variables en el `read`.
+# aquí y nada más. Las dos ventanas de rate_limits (five_hour y seven_day) son
+# líneas gemelas: una tercera se añadiría igual, con sus dos variables en el
+# `read` y una llamada más a sl_limit.
 # `read` con IFS=tab colapsa los tabuladores seguidos, así que un campo vacío
 # correría a todos los que le siguen: por eso cada ausente se rellena con "-".
 # El `map` final extiende la regla a lo que `//` no cubre —una cadena vacía, un
@@ -70,7 +73,10 @@ fi
 # @tsv entero. Los de rate_limits van entre `(...)?` porque no vienen siempre
 # (uso por API, o antes de la primera respuesta) y, si un día cambian de forma,
 # no deben poder llevarse por delante al resto de la línea.
-IFS=$'\t' read -r model used remaining session_id cost cwd dur_ms lim5_pct lim5_reset <<EOF
+# El stderr de jq se descarta: lo único que puede decir es que la entrada no era
+# el JSON esperado, y eso se detecta justo debajo sin ensuciar el terminal.
+IFS=$'\t' read -r model used remaining session_id cost cwd dur_ms \
+  lim5_pct lim5_reset lim7_pct lim7_reset <<EOF
 $(echo "$input" | jq -r '[
   (.model.display_name // "Unknown model"),
   (.context_window.used_percentage // "-"),
@@ -80,25 +86,31 @@ $(echo "$input" | jq -r '[
   (.workspace.current_dir // .cwd // "-"),
   (.cost.total_duration_ms // "-"),
   ((.rate_limits.five_hour.used_percentage)? // "-"),
-  ((.rate_limits.five_hour.resets_at)? // "-")
+  ((.rate_limits.five_hour.resets_at)? // "-"),
+  ((.rate_limits.seven_day.used_percentage)? // "-"),
+  ((.rate_limits.seven_day.resets_at)? // "-")
 ] | map(if type == "number" or (type == "string" and . != "") then . else "-" end)
-  | @tsv')
+  | @tsv' 2>/dev/null)
 EOF
+
+# ---- Entrada inválida: stdin vacío, JSON roto, o un JSON que no es un objeto ----
+# Con un payload válido jq siempre entrega los once campos, cada uno con algo
+# (el `map` de arriba rellena con "-"), así que un $model vacío solo puede
+# significar que jq no produjo nada. Se detecta aquí, sin un proceso más, y se
+# sale ANTES de tocar nada: seguir era dar de alta un estado sin nombre
+# (`vitals-state/`, de ahí el error de redirección) y pintar un 🟡 que afirma
+# "detenida" sobre una sesión de la que no se sabe nada.
+# No se sale en silencio ni con error: Claude Code deja la barra en blanco si la
+# statusline no imprime nada o sale ≠ 0, y una barra en blanco no se distingue
+# de una statusline sin instalar. La línea dice lo único cierto —vitals corrió y
+# no recibió datos—, sin semáforo, sin color y sin stderr.
+if [ -z "$model" ]; then
+  printf '%s' "vitals: sin datos"
+  exit 0
+fi
 
 now=$(date +%s)
 state_dir="$configDir/vitals-state"
-
-# A partir de 48 h se pasa a días: "388h23m" obliga a dividir de cabeza, y a
-# esa escala los minutos ya no dicen nada. Hay tres copias de esta función
-# (vitals, vitals.sh y menubar/vitals.5s.sh): si cambias una, cambia las tres.
-fmt_age() { # segundos -> "45s" / "12m" / "1h05m" / "16d04h"
-  local s=$1
-  if [ "$s" -lt 60 ]; then printf '%ds' "$s"
-  elif [ "$s" -lt 3600 ]; then printf '%dm' "$((s / 60))"
-  elif [ "$s" -lt 172800 ]; then printf '%dh%02dm' "$((s / 3600))" "$(((s % 3600) / 60))"
-  else printf '%dd%02dh' "$((s / 86400))" "$(((s % 86400) / 3600))"
-  fi
-}
 
 # ---- Umbrales y colores ----
 # Todo lo de esta sección es asignación y concatenación: la statusline corre
@@ -164,7 +176,7 @@ sl_level() { # $1 = texto  $2 = % usado  $3 = umbral de aviso  $4 = umbral de al
   fi
 }
 
-# Tiempo que falta, en $left_txt. No se usa fmt_age por dos razones: imprime, y
+# Tiempo que falta, en $left_txt. No se usa vitals_fmt_age por dos razones: imprime, y
 # capturarlo sería un fork por refresco; y por debajo del minuto daría segundos,
 # que en una cuenta atrás que se mira de reojo solo son parpadeo.
 sl_left() { # $1 = segundos
@@ -173,6 +185,47 @@ sl_left() { # $1 = segundos
   elif [ "$1" -lt 172800 ]; then printf -v left_txt '%dh%02dm' "$(($1 / 3600))" "$((($1 % 3600) / 60))"
   else printf -v left_txt '%dd%02dh' "$(($1 / 86400))" "$((($1 % 86400) / 3600))"
   fi
+}
+
+# Una ventana de rate_limits, ya pintada y añadida a $parts: "5h 34% ↻1h20m".
+# Sirve a la de 5 horas y a la semanal, que solo difieren en la etiqueta y en
+# cuándo llevan la cuenta atrás ($4): la de 5 h siempre; la semanal solo desde
+# el umbral de aviso, porque la línea ya es larga y, con la semana holgada, a
+# cuántos días queda el reinicio no cambia nada de lo que vayas a hacer.
+# Sin porcentaje válido no se añade nada. resets_at se trata como dato ajeno, y
+# tiene tres destinos:
+#   - en el futuro y a 8 días o menos: cuenta atrás;
+#   - ausente, no numérico, 0 (el centinela de "sin fecha") o a más de 8 días
+#     (ninguna ventana dura tanto; sería otra unidad, p. ej. milisegundos): el
+#     porcentaje solo, en vez de inventar una cuenta atrás;
+#   - una fecha ya pasada: NADA. Claude Code retira la ventana del payload
+#     cuando vence, así que si sigue ahí el payload está rancio y su porcentaje
+#     es el de una ventana que ya se reinició: un dato viejo que podría salir
+#     en rojo con ⚠ sin que quede nada que cuidar.
+sl_limit() { # $1 = etiqueta  $2 = % usado  $3 = resets_at  $4 = 1: cuenta atrás siempre, 0: solo desde el aviso
+  local pct_int part reset left
+  case "$2" in
+    '' | *[!0-9.]* | .* | *.*.* | ????????????????*) return 0 ;;
+  esac
+  printf -v pct_int '%.0f' "$2"
+  part="$1 ${pct_int}%"
+  reset=${3%%.*}
+  case "$reset" in
+    '' | *[!0-9]* | ????????????????*) : ;;
+    *)
+      reset=$((10#$reset))
+      left=$((reset - now))
+      if [ "$reset" -gt 0 ] && [ "$left" -le 0 ]; then
+        return 0
+      elif [ "$left" -gt 0 ] && [ "$left" -le 691200 ] &&
+           { [ "$4" = 1 ] || [ "$pct_int" -ge "$VITALS_LIMITS_WARN" ]; }; then
+        sl_left "$left"
+        part+=" ↻${left_txt}"
+      fi
+      ;;
+  esac
+  sl_level "$part" "$pct_int" "$VITALS_LIMITS_WARN" "$VITALS_LIMITS_ALERT"
+  parts+=("$seg")
 }
 
 # ---- Alta y relleno del archivo de estado ----
@@ -239,9 +292,12 @@ if [ "$VITALS_SEMAFORO" = 1 ]; then
     *)       light="🟡" ;;
   esac
 
-  if [ "$VITALS_IDLE_TIME" = 1 ] && [ "$state" != working ] && [ -f "$sfile" ]; then
+  # vitals_fmt_age vive en la librería, que aquí es opcional: sin ella el
+  # semáforo sale sin el tiempo en vez de romper la línea.
+  if [ "$VITALS_IDLE_TIME" = 1 ] && [ "$state" != working ] && [ -f "$sfile" ] &&
+     type vitals_fmt_age >/dev/null 2>&1; then
     mt=$(stat -f %m "$sfile" 2>/dev/null)
-    [ -n "$mt" ] && light="$light $(fmt_age $((now - mt)))"
+    [ -n "$mt" ] && light="$light $(vitals_fmt_age $((now - mt)))"
   fi
   parts+=("$light")
 fi
@@ -323,36 +379,17 @@ if [ "$VITALS_COST" = 1 ] && [ "$cost" != "-" ]; then
   fi
 fi
 
-# ---- Límite de uso de 5 h (cuentas de suscripción) ----
-# "5h 34% ↻1h20m": cuánto de la ventana de 5 horas va gastado y cuánto falta
-# para que se reinicie, en los mismos tres niveles que el contexto. Claude Code
-# solo manda rate_limits con suscripción y después de la primera respuesta: sin
-# el porcentaje no se muestra nada, que es mejor que un "5h --" permanente para
-# quien usa la API.
-# resets_at se trata como dato ajeno: vacío, no numérico, en el pasado o a más
-# de 8 días (ninguna ventana dura tanto; sería otra unidad, p. ej. milisegundos)
-# deja el porcentaje sin cuenta atrás en vez de inventar una.
+# ---- Límites de uso: 5 h y 7 días (cuentas de suscripción) ----
+# "5h 34% ↻1h20m  |  7d 41%": cuánto va gastado de cada ventana, en los mismos
+# tres niveles que el contexto, y cuánto falta para que se reinicie. El semanal
+# va compacto —sin cuenta atrás— hasta el umbral de aviso: "7d 72% ↻2d03h".
+# Claude Code solo manda rate_limits con suscripción y después de la primera
+# respuesta, y cada ventana puede faltar por su cuenta: sin su porcentaje no se
+# muestra, que es mejor que un "5h --" permanente para quien usa la API.
+# VITALS_LIMITS=0 apaga las dos; VITALS_LIMITS_WEEK=0, solo la semanal.
 if [ "$VITALS_LIMITS" = 1 ]; then
-  case "$lim5_pct" in
-    '' | *[!0-9.]* | .* | *.*.* | ????????????????*) : ;;
-    *)
-      printf -v lim_int '%.0f' "$lim5_pct"
-      lim_part="5h ${lim_int}%"
-      lim5_reset=${lim5_reset%%.*}
-      case "$lim5_reset" in
-        '' | *[!0-9]* | ????????????????*) : ;;
-        *)
-          left=$((10#$lim5_reset - now))
-          if [ "$left" -gt 0 ] && [ "$left" -le 691200 ]; then
-            sl_left "$left"
-            lim_part+=" ↻${left_txt}"
-          fi
-          ;;
-      esac
-      sl_level "$lim_part" "$lim_int" "$VITALS_LIMITS_WARN" "$VITALS_LIMITS_ALERT"
-      parts+=("$seg")
-      ;;
-  esac
+  sl_limit 5h "$lim5_pct" "$lim5_reset" 1
+  [ "$VITALS_LIMITS_WEEK" = 1 ] && sl_limit 7d "$lim7_pct" "$lim7_reset" 0
 fi
 
 # ---- Rama git + '*' si hay cambios sin commitear ----

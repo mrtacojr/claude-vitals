@@ -35,6 +35,24 @@ vitals_audit_badge() { # $1 = directorio del proyecto
 }
 
 # ===========================================================================
+# Formato
+# ===========================================================================
+
+# Antigüedad legible. A partir de 48 h se pasa a días: "388h23m" obliga a
+# dividir de cabeza, y a esa escala los minutos ya no dicen nada.
+# Vive aquí porque llegó a haber tres copias idénticas (vitals, vitals.sh y
+# menubar/vitals.5s.sh) con un comentario que pedía cambiarlas a la vez: eso
+# aguanta hasta el primer cambio que se olvide de una.
+vitals_fmt_age() { # segundos -> "45s" / "12m" / "1h05m" / "16d04h"
+  local s=$1
+  if [ "$s" -lt 60 ]; then printf '%ds' "$s"
+  elif [ "$s" -lt 3600 ]; then printf '%dm' "$((s / 60))"
+  elif [ "$s" -lt 172800 ]; then printf '%dh%02dm' "$((s / 3600))" "$(((s % 3600) / 60))"
+  else printf '%dd%02dh' "$((s / 86400))" "$(((s % 86400) / 3600))"
+  fi
+}
+
+# ===========================================================================
 # Modo herdr
 # ===========================================================================
 # Dentro de un panel de herdr, TERM_PROGRAM y LC_TERMINAL siguen diciendo
@@ -410,9 +428,19 @@ vitals_tok_read() { # $1 = ruta — imprime los tres valores separados por 0x1F
 # defecto que declaraba bloqueadas a once sesiones cuando lo único que había
 # pasado es que llevaban sesenta segundos sin que nadie las mirara: eso es
 # idle_prompt, no permission_prompt.
+#
+# PostToolUseFailure cuenta igual que PostToolUse. La documentación de hooks es
+# explícita: PostToolUse corre "after a tool call succeeds" y PostToolUseFailure
+# "when a tool that started executing fails"; son excluyentes. Sin el segundo,
+# un comando aprobado que termina en error no producía ningún evento, y la
+# sesión seguía en rojo "te espera" hasta la siguiente herramienta que saliera
+# bien o hasta el Stop. Una herramienta que llegó a ejecutarse —bien o mal—
+# prueba lo mismo: el permiso ya se contestó y Claude sigue con el resultado.
+# (No hay evento para "aprobaste y la herramienta ARRANCÓ": PreToolUse va antes
+# del diálogo. Ese hueco no se cierra aquí; ver el comentario del hook.)
 vitals_herdr_state() { # $1 = evento del hook  $2 = notification_type
   case "$1" in
-    UserPromptSubmit|PostToolUse) printf working ;;
+    UserPromptSubmit|PostToolUse|PostToolUseFailure) printf working ;;
     SessionStart|Stop)            printf idle ;;
     Notification)
       case "$2" in

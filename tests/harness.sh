@@ -27,6 +27,18 @@ export vt_real_home; vt_real_home="$HOME"
 
 vt_fail=0
 
+# Ninguna tanda lee del stdin de quien la lanza: todo lo que un script bajo
+# prueba recibe por stdin se lo pasa la propia prueba, con un pipe o un
+# heredoc. Un stdin heredado solo puede estorbar —cualquier doble o programa
+# que lo lea se queda esperando un EOF que un socket no da nunca—, así que se
+# cierra aquí, una vez, para todas las tandas y para todo lo que lancen. En un
+# shell interactivo no se toca: ahí `exec </dev/null` cerraría la sesión de
+# quien hizo `source` de este archivo a mano.
+case "$-" in
+  *i*) ;;
+  *)   exec </dev/null ;;
+esac
+
 vt_mkjail() {
   # jq no vive en /usr/bin en todos los macOS (suele ser de Homebrew): su
   # directorio se calcula ANTES de recortar el PATH, o la jaula se quedaría
@@ -61,7 +73,16 @@ SH
 # verifica— y jamás toca el escritorio ni roba el foco.
 jail="${VITALS_JAIL:?el doble de osascript solo corre dentro de la jaula}"
 { printf 'osascript'; printf ' %q' "$@"; printf '\n'; } >>"$jail/osascript-calls.log"
-[ -t 0 ] || cat >>"$jail/osascript-calls.log"
+# El stdin se lee SOLO cuando el script viene por ahí, que osascript lo pide
+# con `-` como primer argumento (`osascript - args <<'OSA'`, como hace
+# focus_iterm_session). Antes se leía siempre que el stdin no fuera una
+# terminal, y con `-e` el código real no manda nada: el doble heredaba el stdin
+# de quien lanzó las pruebas, y si ese era un socket que nunca da EOF, el `cat`
+# no volvía (medido: test-jaula colgado 5 minutos en `vitals go w9:p2`). El
+# osascript de verdad tampoco toca su stdin cuando recibe `-e`.
+case "${1:-}" in
+  -) cat >>"$jail/osascript-calls.log" ;;
+esac
 printf 'ok'
 SH
   chmod +x "$VT_JAIL/bin/osascript"
