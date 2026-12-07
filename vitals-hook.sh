@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Hook de estado para claude-vitals.
 # Claude Code lo invoca en eventos del ciclo de vida (UserPromptSubmit, Stop,
-# Notification, etc.) pasando un JSON por stdin. Registra el estado de la
-# sesión, pinta las señales visuales de la ventana y manda una notificación de
-# macOS si Claude se queda esperando.
+# StopFailure, Notification, etc.) pasando un JSON por stdin. Registra el
+# estado de la sesión, pinta las señales visuales de la ventana y manda una
+# notificación de macOS si Claude se queda esperando.
 #
 # Estados: working (verde), idle (amarillo), waiting (rojo, esperando al usuario)
 #
@@ -251,7 +251,11 @@ case "$event" in
     report_state
     report_metadata
     ;;
-  Stop)
+  Stop|StopFailure)
+    # StopFailure llega EN LUGAR de Stop cuando el turno muere por un error de
+    # API, y solo si está registrado en settings.json. Se trata igual a
+    # propósito —amarillo, sin aviso de macOS, sea cual sea el tipo de error—;
+    # el porqué está junto a la tabla, en vitals_herdr_state.
     set_state idle
     tab_color 235 180 0
     signals_sync idle

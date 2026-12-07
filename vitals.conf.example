@@ -10,6 +10,9 @@
 #VITALS_COST=1            # costo acumulado de la sesión en USD
 #VITALS_COST_RATE=1       # añadir el ritmo por hora: "$1.50 ($0.42/h)". Solo aparece cuando
                           # la sesión lleva más de 5 minutos; antes el cociente es ruido
+#VITALS_COST_LOG=1        # registrar el costo por sesión y por día en ~/.claude/vitals-cost/, que es
+                          # de donde `vitals cost` saca el historial por proyecto. Es independiente
+                          # de VITALS_COST (que solo decide si el costo se MUESTRA). 0 = no registrar
 #VITALS_LIMITS=1          # límites de uso de la suscripción: "5h 34% ↻1h20m  |  7d 41%" (% gastado
                           # y tiempo hasta el reinicio). Si Claude Code no manda el dato
                           # (uso por API, o antes de la primera respuesta) no se muestra nada,
@@ -23,6 +26,17 @@
 #VITALS_RC=1              # 📡 al final de la línea si Remote Control está conectado
 #VITALS_AUDIT=1           # ⚖ fase de la auditoría tri-audit del proyecto (.audit/estado.md)
 #VITALS_AUDIT_CACHE_SECS=15 # cada cuántos segundos re-leer estado.md
+
+## Ajuste al ancho del terminal (paneles angostos)
+#VITALS_FIT=1             # si la línea no cabe, se acorta por pasos en vez de dejar que Claude Code la
+                          # corte por la derecha: primero los "todo bien" (📡 rc, 3IA ✓, ⚖ ✓), luego
+                          # separadores estrechos y la barra del contexto, después el ritmo $/h, el
+                          # límite de 7 días, la cuenta atrás del de 5 h, el modelo y la rama. Nunca
+                          # se quita el semáforo ni nada en aviso o alerta. 0 = no acortar nunca
+#VITALS_WIDTH=            # vacío = el ancho que da Claude Code en COLUMNS, menos 4 de margen. Un
+                          # número = columnas que la línea no debe pasar, tal cual (sin restar nada).
+                          # Sirve si tu Claude Code no exporta COLUMNS, o si usas `padding` en
+                          # statusLine (réstale además el doble del padding)
 
 ## Colores de la statusline
 #VITALS_COLOR=1           # un tono por segmento. 0 = sin color salvo las alertas en rojo/amarillo,

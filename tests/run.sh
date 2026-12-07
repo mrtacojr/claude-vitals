@@ -7,7 +7,7 @@
 cd "$(dirname "$0")" || exit 1
 
 fallas=0
-for t in test-estado.sh test-jaula.sh test-hook-gc.sh test-cli.sh test-statusline.sh; do
+for t in test-estado.sh test-jaula.sh test-hook-gc.sh test-cli.sh test-statusline.sh test-cost.sh; do
   printf '== %s ==\n' "$t"
   # Sin stdin heredado: ver el `exec </dev/null` de harness.sh. Aquí va también
   # para que valga desde la primera línea de la tanda, antes de que cargue el

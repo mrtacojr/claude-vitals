@@ -438,15 +438,89 @@ vitals_tok_read() { # $1 = ruta — imprime los tres valores separados por 0x1F
 # prueba lo mismo: el permiso ya se contestó y Claude sigue con el resultado.
 # (No hay evento para "aprobaste y la herramienta ARRANCÓ": PreToolUse va antes
 # del diálogo. Ese hueco no se cierra aquí; ver el comentario del hook.)
+#
+# StopFailure es el otro final de turno. La documentación de hooks: "Runs
+# instead of Stop when the turn ends due to an API error" — en lugar de, no
+# además de: son excluyentes, y sin esta fila el turno que moría por un error
+# de API no producía ningún evento que vitals escuchara y la sesión seguía en
+# verde "trabajando" sin hacer nada, hasta el siguiente prompt.
+# Es `idle` y no `blocked`, para TODOS los tipos de error, y es deliberado:
+#   - `blocked`/waiting significa "hay un diálogo abierto que solo tú puedes
+#     contestar". Aquí no lo hay: la sesión está detenida igual que tras un
+#     Stop, y la siguiente jugada es tuya en los dos casos.
+#   - el payload sí trae el tipo (`error`: rate_limit, server_error,
+#     authentication_failed, billing_error…), pero la documentación solo los
+#     enumera: no dice cuáles se resuelven solos y cuáles exigen acción, así
+#     que separarlos sería una clasificación inventada aquí. Y el caso que sí
+#     documenta apunta al otro lado: tras un límite de uso de claude.ai Claude
+#     Code puede quedarse esperando el reinicio y continuar solo (los
+#     notification_type quota_auto_resume_*).
+#   - los errores de API vienen en racimo: un 529 o un rate limit tumba a la
+#     vez los turnos de todas las sesiones abiertas. En rojo serían treinta
+#     avisos de macOS y un "30 esperándote" por una sola causa — y ese rojo,
+#     por llevar marca de formato, no lo corregiría nadie hasta el siguiente
+#     prompt de cada sesión. Es el grito sin certeza que este repo no da.
+# Lo que se pierde: en amarillo no se distingue "terminó" de "murió por error".
+# Con tres estados no cabe; el motivo queda a la vista en la propia sesión.
+#
+# Los tres quota_auto_resume_* son el desenlace de una espera por límite de uso
+# de claude.ai, y cada uno va a un estado distinto porque la documentación de
+# hooks dice de cada uno una cosa distinta (revisada el 2026-12-07, 2.1.337):
+#   - `_fired`: "Claude Code continues your task after a claude.ai usage limit
+#     paused it". La sesión vuelve a trabajar SOLA: es `working`. Estuvo en
+#     `idle`, y era el caso exacto en que más engañaba: la tarea corría de nuevo
+#     y el semáforo decía "detenida". El verde tiene salida: la continuación es
+#     un turno normal ("Claude Code prompts Claude to pick the task up where it
+#     stopped") que acaba en Stop o StopFailure, y si no llega a arrancar o
+#     vuelve a chocar con el límite hasta agotar los reintentos, llega
+#     `_disabled`.
+#   - `_disabled`: "Claude Code ends its wait for a claude.ai usage limit
+#     without continuing your task" (ajuste apagado, reinicio a más de 24 h, la
+#     continuación bloqueada o reintentos agotados). Ya nada va a pasar solo y
+#     no hay diálogo que contestar: `idle`, igual que un Stop. No tenía fila, y
+#     al conservar el estado dejaba en verde para siempre a la sesión cuya
+#     continuación (`_fired` → working) murió antes de llegar al modelo.
+#   - `_stale`: "Claude Code waits for you to press Enter instead of
+#     continuing". Eso sí es esperarte: `blocked`. Sale con el Enter (la
+#     continuación es un turno: su UserPromptSubmit, sus herramientas, su Stop)
+#     o con un prompt tuyo. Hueco conocido: si en vez de Enter cancelas con Esc
+#     o Ctrl+C, la documentación es explícita en que no avisa (`_disabled`
+#     "Doesn't fire when you press Esc or Ctrl+C"), y el rojo dura hasta tu
+#     siguiente prompt en esa sesión. Se deja en rojo porque la espera es
+#     cierta y quien la cancela está delante de esa misma sesión.
+#
+# Los de elicitation (un servidor MCP te pide un dato) NO tienen fila, y no es
+# un olvido. `elicitation_dialog` y `elicitation_url_dialog` son un "te espero"
+# de verdad, y casi todos los desenlaces avisan: al contestar, rechazar o
+# cancelar llega la notificación `elicitation_response` ("An MCP elicitation
+# response is sent back to the server") y el evento ElicitationResult ("also
+# run when the user declines or cancels"). Pero hay uno documentado que no
+# manda respuesta alguna: en el diálogo de una tarea MCP, Esc es "contestar más
+# tarde" ("press Esc in the dialog to answer later", desde 2.1.324) — el
+# diálogo se cierra, al servidor no se le responde y no sale ni
+# `elicitation_response` ni ElicitationResult. Si la tarea preguntó con Claude
+# ya detenido tampoco hay PostToolUse ni Stop que lo tapen después, y el rojo
+# se quedaría hasta el siguiente prompt. Un rojo que no se apaga solo es el
+# peor defecto que ha tenido este repo, así que mientras Claude Code no avise
+# de ese cierre estos tipos conservan el estado. Y sin el rojo tampoco se
+# mapean `elicitation_response` ni `elicitation_complete`: no hay nada que
+# apagar, y pintarlos `working` dejaría en verde a la sesión detenida cuya
+# tarea de fondo fue la que preguntó.
+#
+# Tampoco tienen fila, por no decir nada sobre si te necesita:
+# `auth_success`, `auth_storage_failure` y `plugin_notification` (este último
+# es texto libre de un mod).
 vitals_herdr_state() { # $1 = evento del hook  $2 = notification_type
   case "$1" in
     UserPromptSubmit|PostToolUse|PostToolUseFailure) printf working ;;
-    SessionStart|Stop)            printf idle ;;
+    SessionStart|Stop|StopFailure) printf idle ;;
     Notification)
       case "$2" in
         permission_prompt|worker_permission_prompt|agent_needs_input|quota_auto_resume_stale)
           printf blocked ;;
-        idle_prompt|agent_completed|quota_auto_resume_fired)
+        quota_auto_resume_fired)
+          printf working ;;
+        idle_prompt|agent_completed|quota_auto_resume_disabled)
           printf idle ;;
         *)  printf unknown ;;
       esac ;;

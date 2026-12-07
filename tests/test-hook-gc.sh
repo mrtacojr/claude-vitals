@@ -70,7 +70,7 @@ sesion_completa a-viva   "$$"      "w9:p1"
 sesion_completa a-muerta "$muerto" "w9:p2"
 envejecer "$(vt_state_dir)/a-viva" 5
 antes=$(foto)
-for ev in SessionStart UserPromptSubmit PostToolUse Notification Stop SessionEnd; do
+for ev in SessionStart UserPromptSubmit PostToolUse Notification Stop StopFailure SessionEnd; do
   VITALS_PROBE=1 VITALS_GC_INTERVAL=0 hook a-sonda "$ev"
 done
 # También contra una sesión que SÍ existe: la sonda hereda el entorno del padre

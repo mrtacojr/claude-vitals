@@ -6,6 +6,12 @@
 # Módulos configurables en ~/.claude/vitals.conf (ver vitals.conf.example).
 # Also forwards data to spacecake if running inside a spacecake terminal.
 
+# El ancho del terminal lo pasa Claude Code en COLUMNS (ver "Ajuste al ancho",
+# abajo). Se guarda ANTES de lanzar ningún proceso: un bash con `checkwinsize`
+# activo (el default desde bash 5) puede reescribir COLUMNS al volver de cada
+# comando externo, y aquí lo que vale es lo que dijo Claude Code.
+sl_cols="${COLUMNS:-}"
+
 input=$(cat)
 
 configDir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
@@ -21,11 +27,14 @@ configDir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 : "${VITALS_CTX_BAR:=1}"
 : "${VITALS_COST:=1}"
 : "${VITALS_COST_RATE:=1}"
+: "${VITALS_COST_LOG:=1}"
 : "${VITALS_LIMITS:=1}"
 : "${VITALS_LIMITS_WEEK:=1}"
 : "${VITALS_LIMITS_WARN:=60}"
 : "${VITALS_LIMITS_ALERT:=80}"
 : "${VITALS_COLOR:=1}"
+: "${VITALS_FIT:=1}"
+: "${VITALS_WIDTH:=}"
 : "${VITALS_GIT:=1}"
 : "${VITALS_GIT_CACHE_SECS:=10}"
 : "${VITALS_IDLE_TIME:=1}"
@@ -109,8 +118,117 @@ if [ -z "$model" ]; then
   exit 0
 fi
 
-now=$(date +%s)
+# El epoch y la fecha local salen del MISMO `date`: la fecha la necesita el
+# registro de costo (abajo) y pedirla aparte sería un proceso más por refresco.
+# Se parte con expansión de parámetros y no con un `read <<EOF`: en bash 3.2 un
+# heredoc es un archivo temporal, y medido son 0,3 ms más por refresco.
+now=$(date '+%s %Y-%m-%d')
+today=${now#* }
+now=${now%% *}
 state_dir="$configDir/vitals-state"
+
+# ---- Costo: formateo ----
+# "$1.50" y sus centavos como entero, una sola vez y sin procesos: los usan el
+# registro de justo debajo y el segmento de costo con su ritmo por hora. Sin
+# costo, o con uno que no es un número, $cost_part queda vacío; con uno
+# negativo, o que no es finito, quedan vacíos los centavos.
+cost_part="" cents=""
+if [ "$cost" != "-" ]; then
+  if printf -v cost_part '$%.2f' "$cost" 2>/dev/null; then
+    cents=${cost_part//[!0-9]/}
+    case "$cost_part" in *-*) cents="" ;; esac
+  else
+    cost_part=""
+  fi
+fi
+dur_ms=${dur_ms%%.*}
+case "$dur_ms" in '' | *[!0-9]* | ????????????????*) dur_ms=0 ;; esac
+dur_ms=$((10#$dur_ms))
+
+# ---- Registro del costo, para el historial por proyecto (`vitals cost`) ----
+# Solo la statusline puede llevarlo: es el único sitio al que llega
+# cost.total_cost_usd (el payload de los hooks no lo trae). Un archivo por
+# sesión en vitals-cost/ —FUERA de vitals-state/ a propósito: ahí la recolección
+# de basura borra todo lo de las sesiones muertas, y el historial tiene que
+# sobrevivir a la sesión—. El formato es un contrato con `vitals cost`:
+#   v1
+#   <cwd del proyecto, tal cual>
+#   <último costo acumulado visto, en centavos>
+#   <YYYY-MM-DD><TAB><centavos gastados ese día>     (una línea por día, fecha local)
+# Cada refresco compara el costo actual con el último visto y le suma la
+# diferencia al día de hoy. Si el costo bajó es que se reinició (`/clear` lo
+# pone a cero): lo gastado desde entonces es el valor nuevo entero.
+# El camino normal —el costo no cambió— son tres `read` y ni un proceso. Cuando
+# cambia (una vez por respuesta de la API, no por refresco) se reescribe el
+# archivo con un temporal y un `mv`: Claude Code mata a la statusline en curso
+# cuando llega el siguiente refresco, y un archivo a medias haría contar otra
+# vez todo el costo de la sesión.
+sl_cost_log() {
+  local dir="$configDir/vitals-cost" file cur ver="" last="" d c
+  local delta=0 body="" found=0 tmp
+  file="$dir/$session_id"
+  cur=$((10#$cents))
+  if [ -f "$file" ]; then
+    # Un archivo ilegible, de otra versión o con el último costo estropeado se
+    # trata como recién visto SIN gasto (delta se queda en 0): se rebasa al
+    # costo actual en vez de inventar de qué día era la diferencia. Sus líneas
+    # de día válidas se conservan.
+    {
+      IFS= read -r ver
+      IFS= read -r _    # el cwd guardado: se reescribe siempre con el actual
+      IFS= read -r last
+      if [ "$ver" = v1 ]; then
+        case "$last" in
+          '' | *[!0-9]* | ????????????????*) : ;;
+          *)
+            delta=$((cur - 10#$last))
+            # Sin cambio: aquí termina casi siempre, sin haber escrito nada.
+            [ "$delta" -eq 0 ] && return 0
+            [ "$delta" -lt 0 ] && delta=$cur
+            ;;
+        esac
+      fi
+      # El `|| [ -n "$d" ]` recoge una última línea sin salto final.
+      while IFS=$'\t' read -r d c || [ -n "$d" ]; do
+        case "$d" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) : ;; *) continue ;; esac
+        case "$c" in '' | *[!0-9]* | ????????????????*) continue ;; esac
+        if [ "$d" = "$today" ] && [ "$found" = 0 ]; then
+          found=1
+          c=$((10#$c + delta))
+        fi
+        body+="$d"$'\t'"$c"$'\n'
+      done
+    } 2>/dev/null <"$file"
+  elif [ "$dur_ms" -lt 600000 ]; then
+    # Primera vez que se ve la sesión, y es nueva (menos de 10 minutos, o sin
+    # dato de duración): todo su costo es de hoy.
+    delta=$cur
+  fi
+  # ...y si ya llevaba tiempo abierta (esto se instaló con la sesión a medias),
+  # delta se queda en 0: ese costo anterior no se sabe de qué día es, y
+  # atribuirlo a hoy inflaría el día de la instalación. El archivo se crea
+  # igual, con el costo actual como punto de partida.
+  [ "$found" = 0 ] && [ "$delta" -gt 0 ] && body+="$today"$'\t'"$delta"$'\n'
+  [ -d "$dir" ] || mkdir -p "$dir" 2>/dev/null || return 0
+  # El temporal empieza por punto: quien liste el directorio con un `*` no lo ve.
+  tmp="$dir/.$session_id.$$"
+  { printf 'v1\n%s\n%s\n%s' "$cwd" "$cur" "$body" >"$tmp"; } 2>/dev/null &&
+    mv -f "$tmp" "$file" 2>/dev/null
+  return 0
+}
+# Sin sesión, sin costo utilizable o sin fecha no se registra nada.
+# VITALS_COST_LOG es independiente de VITALS_COST, que solo decide si el costo
+# se MUESTRA.
+if [ "$VITALS_COST_LOG" = 1 ] && [ -n "$cents" ] && [ "${#cents}" -le 15 ]; then
+  case "$session_id" in
+    - | */* | .*) : ;;
+    *)
+      case "$today" in
+        [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) sl_cost_log ;;
+      esac
+      ;;
+  esac
+fi
 
 # ---- Umbrales y colores ----
 # Todo lo de esta sección es asignación y concatenación: la statusline corre
@@ -169,8 +287,11 @@ fi
 # aviso y alerta. La alerta es la de siempre —rojo negrita con ⚠— y no depende
 # de VITALS_COLOR. Deja el segmento ya pintado en $seg (una variable y no un
 # `$(...)`, por lo dicho arriba).
+# En $seg_t queda el mismo texto sin escapes, que es el que se mide para el
+# ajuste al ancho.
 sl_level() { # $1 = texto  $2 = % usado  $3 = umbral de aviso  $4 = umbral de alerta
-  if [ "$2" -ge "$4" ]; then seg=$'\033[1;31m'"$1 ⚠"$'\033[0m'
+  seg_t="$1"
+  if [ "$2" -ge "$4" ]; then seg_t="$1 ⚠"; seg=$'\033[1;31m'"$seg_t"$'\033[0m'
   elif [ "$2" -ge "$3" ]; then seg="${c_warn}$1${rst}"
   else seg="${c_ok}$1${rst}"
   fi
@@ -187,7 +308,7 @@ sl_left() { # $1 = segundos
   fi
 }
 
-# Una ventana de rate_limits, ya pintada y añadida a $parts: "5h 34% ↻1h20m".
+# Una ventana de rate_limits, ya pintada y puesta en su casilla: "5h 34% ↻1h20m".
 # Sirve a la de 5 horas y a la semanal, que solo difieren en la etiqueta y en
 # cuándo llevan la cuenta atrás ($4): la de 5 h siempre; la semanal solo desde
 # el umbral de aviso, porque la línea ya es larga y, con la semana holgada, a
@@ -202,13 +323,18 @@ sl_left() { # $1 = segundos
 #     cuando vence, así que si sigue ahí el payload está rancio y su porcentaje
 #     es el de una ventana que ya se reinició: un dato viejo que podría salir
 #     en rojo con ⚠ sin que quede nada que cuidar.
-sl_limit() { # $1 = etiqueta  $2 = % usado  $3 = resets_at  $4 = 1: cuenta atrás siempre, 0: solo desde el aviso
+# Para el ajuste al ancho deja además, por casilla ($5), el porcentaje entero
+# (L_<casilla>_pct), el texto sin cuenta atrás (L_<casilla>_short) y si la lleva
+# (L_<casilla>_cd).
+sl_limit() { # $1 = etiqueta  $2 = % usado  $3 = resets_at  $4 = 1: cuenta atrás siempre, 0: solo desde el aviso  $5 = casilla
   local pct_int part reset left
   case "$2" in
     '' | *[!0-9.]* | .* | *.*.* | ????????????????*) return 0 ;;
   esac
   printf -v pct_int '%.0f' "$2"
   part="$1 ${pct_int}%"
+  printf -v "L_$5_pct" '%s' "$pct_int"
+  printf -v "L_$5_short" '%s' "$part"
   reset=${3%%.*}
   case "$reset" in
     '' | *[!0-9]* | ????????????????*) : ;;
@@ -221,11 +347,13 @@ sl_limit() { # $1 = etiqueta  $2 = % usado  $3 = resets_at  $4 = 1: cuenta atrá
            { [ "$4" = 1 ] || [ "$pct_int" -ge "$VITALS_LIMITS_WARN" ]; }; then
         sl_left "$left"
         part+=" ↻${left_txt}"
+        printf -v "L_$5_cd" 1
       fi
       ;;
   esac
   sl_level "$part" "$pct_int" "$VITALS_LIMITS_WARN" "$VITALS_LIMITS_ALERT"
-  parts+=("$seg")
+  printf -v "P_$5" '%s' "$seg"
+  printf -v "T_$5" '%s' "$seg_t"
 }
 
 # ---- Alta y relleno del archivo de estado ----
@@ -277,9 +405,23 @@ fi
 # ---- Estado de la sesión, escrito por vitals-hook.sh ----
 state=idle
 sfile="$state_dir/$session_id"
-[ -f "$sfile" ] && state=$(head -n 1 "$sfile")
+# Con `read` y no con `$(head -n 1 ...)`: es un proceso menos por refresco, que
+# paga con creces lo que cuestan el registro de costo y el ajuste al ancho.
+# Como `head` sobre un archivo vacío, un `read` que no lee nada deja $state vacío.
+[ -f "$sfile" ] && IFS= read -r state <"$sfile"
 
-parts=()
+# ---- Las casillas de la línea ----
+# Cada segmento tiene dos variables: P_<casilla>, pintado (con sus escapes de
+# color), y T_<casilla>, el mismo texto sin escapes. P_ vacía = el segmento no
+# sale. El texto plano existe para poder medir el ancho visible sin lanzar un
+# proceso que quite los escapes (ver "Ajuste al ancho", al final). El orden en
+# que salen lo fija sl_join.
+P_light="" T_light="" P_model="" T_model="" P_ctx="" T_ctx="" P_cost="" T_cost=""
+P_lim5="" T_lim5="" P_lim7="" T_lim7="" P_git="" T_git="" P_audit="" T_audit=""
+P_ai="" T_ai="" P_rc="" T_rc=""
+# Lo que el ajuste necesita para rehacer un segmento más corto.
+ctx_short="" cost_base="" audit_ok=0 ai_ok=0
+L_lim5_pct=0 L_lim5_short="" L_lim5_cd=0 L_lim7_pct=0 L_lim7_short="" L_lim7_cd=0
 
 # ---- Semáforo ----
 # working parpadea verde, waiting parpadea rojo (requiere statusLine.refreshInterval),
@@ -299,7 +441,7 @@ if [ "$VITALS_SEMAFORO" = 1 ]; then
     mt=$(stat -f %m "$sfile" 2>/dev/null)
     [ -n "$mt" ] && light="$light $(vitals_fmt_age $((now - mt)))"
   fi
-  parts+=("$light")
+  P_light="$light" T_light="$light"
 fi
 
 # ---- Reconciliación de las señales visuales de la ventana ----
@@ -323,7 +465,7 @@ $(basename "$cwd")" && : >"$bmark"
 fi
 
 # ---- Modelo ----
-[ "$VITALS_MODEL" = 1 ] && parts+=("${c_model}${model}${rst}")
+[ "$VITALS_MODEL" = 1 ] && P_model="${c_model}${model}${rst}" T_model="$model"
 
 # ---- Contexto: barra + % usado, en tres niveles ----
 # Menta por debajo de VITALS_CTX_WARN, durazno hasta VITALS_CTX_ALERT y, desde
@@ -349,10 +491,11 @@ if [ "$VITALS_CTX" = 1 ]; then
     else
       ctx_part="ctx ${used_int}% used | ${remaining_int}% left"
     fi
+    ctx_short="ctx ${used_int}%"
     sl_level "$ctx_part" "$used_int" "$VITALS_CTX_WARN" "$VITALS_CTX_ALERT"
-    parts+=("$seg")
+    P_ctx="$seg" T_ctx="$seg_t"
   else
-    parts+=("${c_ok}ctx --${rst}")
+    P_ctx="${c_ok}ctx --${rst}" T_ctx="ctx --"
   fi
 fi
 
@@ -360,23 +503,18 @@ fi
 # El ritmo es costo / duración de reloj de la sesión (cost.total_duration_ms).
 # Por debajo de 5 minutos no se muestra: el cociente de dos números pequeños es
 # ruido (un primer turno de $0.30 en 20 s saldría como "$54/h").
-# Aritmética entera en centavos: los dígitos se sacan del "$1.50" ya
-# formateado, así que no hace falta ni bc ni otro campo de jq.
-if [ "$VITALS_COST" = 1 ] && [ "$cost" != "-" ]; then
-  if printf -v cost_part '$%.2f' "$cost" 2>/dev/null; then
-    dur_ms=${dur_ms%%.*}
-    case "$dur_ms" in '' | *[!0-9]* | ????????????????*) dur_ms=0 ;; esac
-    dur_ms=$((10#$dur_ms))
-    cents=${cost_part//[!0-9]/}
-    case "$cost_part" in *-*) cents="" ;; esac
-    if [ "$VITALS_COST_RATE" = 1 ] && [ "$dur_ms" -ge 300000 ] &&
-       [ -n "$cents" ] && [ "${#cents}" -le 9 ]; then
-      rate=$(((10#$cents * 3600000 + dur_ms / 2) / dur_ms))
-      printf -v rate_txt '$%d.%02d' "$((rate / 100))" "$((rate % 100))"
-      cost_part+=" (${rate_txt}/h)"
-    fi
-    parts+=("${c_cost}${cost_part}${rst}")
+# Aritmética entera en centavos: $cost_part, $cents y $dur_ms vienen ya hechos
+# de arriba ("Costo: formateo"), así que no hace falta ni bc ni otro campo de jq.
+if [ "$VITALS_COST" = 1 ] && [ -n "$cost_part" ]; then
+  if [ "$VITALS_COST_RATE" = 1 ] && [ "$dur_ms" -ge 300000 ] &&
+     [ -n "$cents" ] && [ "${#cents}" -le 9 ]; then
+    rate=$(((10#$cents * 3600000 + dur_ms / 2) / dur_ms))
+    printf -v rate_txt '$%d.%02d' "$((rate / 100))" "$((rate % 100))"
+    # Sin el ritmo, para cuando la línea no quepa.
+    cost_base="$cost_part"
+    cost_part+=" (${rate_txt}/h)"
   fi
+  P_cost="${c_cost}${cost_part}${rst}" T_cost="$cost_part"
 fi
 
 # ---- Límites de uso: 5 h y 7 días (cuentas de suscripción) ----
@@ -388,8 +526,8 @@ fi
 # muestra, que es mejor que un "5h --" permanente para quien usa la API.
 # VITALS_LIMITS=0 apaga las dos; VITALS_LIMITS_WEEK=0, solo la semanal.
 if [ "$VITALS_LIMITS" = 1 ]; then
-  sl_limit 5h "$lim5_pct" "$lim5_reset" 1
-  [ "$VITALS_LIMITS_WEEK" = 1 ] && sl_limit 7d "$lim7_pct" "$lim7_reset" 0
+  sl_limit 5h "$lim5_pct" "$lim5_reset" 1 lim5
+  [ "$VITALS_LIMITS_WEEK" = 1 ] && sl_limit 7d "$lim7_pct" "$lim7_reset" 0 lim7
 fi
 
 # ---- Rama git + '*' si hay cambios sin commitear ----
@@ -408,7 +546,7 @@ if [ "$VITALS_GIT" = 1 ] && [ -d "$cwd" ]; then
     fi
     mkdir -p "$state_dir" && printf '%s' "$git_part" >"$gcache"
   fi
-  [ -n "$git_part" ] && parts+=("${c_git}${git_part}${rst}")
+  [ -n "$git_part" ] && P_git="${c_git}${git_part}${rst}" T_git="$git_part"
 fi
 
 # ---- tri-audit: fase actual de la auditoría 3-IA del workspace, si hay una ----
@@ -423,10 +561,10 @@ if [ "$VITALS_AUDIT" = 1 ] && [ -d "$cwd" ] && type vitals_audit_badge >/dev/nul
   fi
   case "$badge" in
     "") : ;;
-    STOP*)   parts+=($'\033[1;31m'"⚖ $badge"$'\033[0m') ;;
-    *gate*)  parts+=($'\033[1;33m'"⚖ $badge"$'\033[0m') ;;
-    OK)      parts+=("${c_audit}⚖ ✓${rst}") ;;
-    *)       parts+=("${c_audit}⚖ ${badge}${rst}") ;;
+    STOP*)   T_audit="⚖ $badge"; P_audit=$'\033[1;31m'"$T_audit"$'\033[0m' ;;
+    *gate*)  T_audit="⚖ $badge"; P_audit=$'\033[1;33m'"$T_audit"$'\033[0m' ;;
+    OK)      T_audit="⚖ ✓"; P_audit="${c_audit}${T_audit}${rst}"; audit_ok=1 ;;
+    *)       T_audit="⚖ $badge"; P_audit="${c_audit}${T_audit}${rst}" ;;
   esac
 fi
 
@@ -469,9 +607,9 @@ if [ "$VITALS_AI_BADGE" = 1 ] && [ -f "$libfile" ]; then
   fi
   if [ -f "$ai_cache" ]; then
     if [ -z "$ai_fails" ]; then
-      parts+=("${c_ai}3IA ✓${rst}")
+      T_ai="3IA ✓"; P_ai="${c_ai}${T_ai}${rst}"; ai_ok=1
     else
-      parts+=($'\033[1;31m'"3IA ✗ ${ai_fails% }"$'\033[0m')
+      T_ai="3IA ✗ ${ai_fails% }"; P_ai=$'\033[1;31m'"$T_ai"$'\033[0m'
     fi
   fi
 fi
@@ -480,7 +618,7 @@ fi
 # subprocesos de la statusline solo mientras el bridge está conectado (v2.1.199+).
 # CLAUDE_CODE_REMOTE_SESSION_ID es el equivalente en sesiones cloud.
 if [ "$VITALS_RC" = 1 ] && { [ -n "$CLAUDE_CODE_BRIDGE_SESSION_ID" ] || [ -n "$CLAUDE_CODE_REMOTE_SESSION_ID" ]; }; then
-  parts+=("${c_rc}📡 rc${rst}")
+  T_rc="📡 rc"; P_rc="${c_rc}${T_rc}${rst}"
 fi
 
 # ---- Telemetría al sidebar de herdr -----------------------------------------
@@ -527,10 +665,130 @@ if [ "$VITALS_HERDR_METADATA" = 1 ] && type vitals_herdr >/dev/null 2>&1 &&
 fi
 
 # ---- Armar la línea ----
-# Sin salto de línea final, y con el separador ya pintado (o no) en $sep.
-out=""
-for p in "${parts[@]}"; do
-  [ -n "$out" ] && out+="$sep"
-  out+="$p"
-done
-printf '%s' "$out"
+# Con el separador ya pintado (o no) en $sep. Deja la línea en $out y su ancho
+# visible, en columnas, en $out_w: los caracteres del texto plano de cada
+# casilla, más 1 por cada símbolo de ancho doble. Los únicos dobles que pinta
+# vitals son la luz del semáforo (🟢🔴🟡⚪) y el 📡, uno por casilla; ▰▱⎇⚖↻✓✗⚠
+# ocupan una columna (East Asian Width "N" en Unicode). El ancho solo es exacto
+# si ${#t} cuenta caracteres: de eso se ocupa sl_render.
+sep_w=5
+sl_put() { # $1 = pintado  $2 = texto plano  $3 = símbolos de ancho doble que lleva
+  [ -n "$1" ] || return 0
+  [ -n "$out" ] && { out+="$sep"; out_w=$((out_w + sep_w)); }
+  out+="$1"
+  out_w=$((out_w + ${#2} + $3))
+}
+sl_join() {
+  out="" out_w=0
+  sl_put "$P_light" "$T_light" 1
+  sl_put "$P_model" "$T_model" 0
+  sl_put "$P_ctx"   "$T_ctx"   0
+  sl_put "$P_cost"  "$T_cost"  0
+  sl_put "$P_lim5"  "$T_lim5"  0
+  sl_put "$P_lim7"  "$T_lim7"  0
+  sl_put "$P_git"   "$T_git"   0
+  sl_put "$P_audit" "$T_audit" 0
+  sl_put "$P_ai"    "$T_ai"    0
+  sl_put "$P_rc"    "$T_rc"    1
+}
+
+# ---- Ajuste al ancho ----
+# Claude Code corta por la derecha la línea que no cabe, y lo que se pierde es
+# lo que haya al final, importe o no. Aquí se decide qué se pierde: mientras la
+# línea no quepa en $fit_w se va degradando paso a paso, y se para en cuanto
+# cabe. El orden va de lo que menos cuesta perder a lo que más:
+#   1-3   los avisos de "todo bien", que no cambian nada de lo que vayas a
+#         hacer: 📡 rc, 3IA ✓ (solo sano) y ⚖ ✓ (solo con la auditoría completa);
+#   4-5   lo que no pierde ni un dato: separadores estrechos (" | ") y la barra
+#         del contexto, que repite el porcentaje que tiene al lado;
+#   6     el ritmo ($/h), que es un derivado del costo;
+#   7-8   el semanal: primero su cuenta atrás y luego entero, pero entero solo
+#         si está por debajo del aviso;
+#   9     la cuenta atrás del de 5 h, también solo por debajo del aviso: con el
+#         límite apretado, cuándo se reinicia es justo lo que hay que saber;
+#   10-11 el modelo y, al final, la rama.
+# Nunca se quita el semáforo ni un segmento en aviso o en alerta (contexto o
+# límite altos, 3IA ✗, ⚖ STOP, ⚖ gate), ni el costo, ni la fase de una auditoría
+# en curso. Si con todo eso la línea sigue sin caber, sale así y la corta Claude
+# Code, como antes.
+sl_fit() {
+  local step
+  for step in rc ai audit sep bar rate cd7 lim7 cd5 model git; do
+    [ "$out_w" -le "$fit_w" ] && return 0
+    case "$step" in
+      rc)    [ -n "$P_rc" ] || continue; P_rc="" ;;
+      ai)    [ "$ai_ok" = 1 ] || continue; P_ai="" ;;
+      audit) [ "$audit_ok" = 1 ] || continue; P_audit="" ;;
+      sep)   sep=" ${c_sep}|${rst} "; sep_w=3 ;;
+      bar)
+        [ -n "$ctx_short" ] || continue
+        sl_level "$ctx_short" "$used_int" "$VITALS_CTX_WARN" "$VITALS_CTX_ALERT"
+        P_ctx="$seg" T_ctx="$seg_t"
+        ;;
+      rate)  [ -n "$cost_base" ] || continue; P_cost="${c_cost}${cost_base}${rst}" T_cost="$cost_base" ;;
+      cd7)
+        [ "$L_lim7_cd" = 1 ] || continue
+        sl_level "$L_lim7_short" "$L_lim7_pct" "$VITALS_LIMITS_WARN" "$VITALS_LIMITS_ALERT"
+        P_lim7="$seg" T_lim7="$seg_t"
+        ;;
+      lim7)
+        [ -n "$P_lim7" ] && [ "$L_lim7_pct" -lt "$VITALS_LIMITS_WARN" ] || continue
+        P_lim7=""
+        ;;
+      cd5)
+        [ "$L_lim5_cd" = 1 ] && [ "$L_lim5_pct" -lt "$VITALS_LIMITS_WARN" ] || continue
+        sl_level "$L_lim5_short" "$L_lim5_pct" "$VITALS_LIMITS_WARN" "$VITALS_LIMITS_ALERT"
+        P_lim5="$seg" T_lim5="$seg_t"
+        ;;
+      model) [ -n "$P_model" ] || continue; P_model="" ;;
+      git)   [ -n "$P_git" ] || continue; P_git="" ;;
+    esac
+    sl_join
+  done
+}
+
+# El ancho disponible, en $fit_w (0 = no se sabe, o no se ajusta). Claude Code
+# le pasa a la statusline el ancho del terminal en COLUMNS —el del panel, dentro
+# de un multiplexor— y recomienda dejar la línea cuatro columnas más corta, que
+# son las del margen que él añade a los lados (documentación oficial,
+# "Size output to the terminal"). `tput cols` y `stty size` no valen: son un
+# proceso por refresco y además la statusline corre sin terminal. VITALS_WIDTH
+# con un número manda sobre COLUMNS y se usa tal cual, sin restarle margen: es
+# el ancho que la línea no debe pasar. Cualquier otra cosa en VITALS_WIDTH se
+# ignora, y un COLUMNS ausente o que no es un número deja la línea como está.
+fit_w=0
+if [ "$VITALS_FIT" = 1 ]; then
+  case "$VITALS_WIDTH" in
+    '' | *[!0-9]* | ??????*)
+      case "$sl_cols" in
+        '' | *[!0-9]* | ??????*) : ;;
+        *) fit_w=$((10#$sl_cols - 4)) ;;
+      esac
+      ;;
+    *) fit_w=$((10#$VITALS_WIDTH)) ;;
+  esac
+  [ "$fit_w" -gt 0 ] || fit_w=0
+fi
+
+# ${#t} cuenta caracteres con un locale UTF-8 y bytes con "C" (lo que hay si
+# quien lanzó a Claude Code no traía locale): un ▰ contaría 3 y la línea
+# parecería más ancha de lo que es. Si el entorno no trae uno UTF-8 se fija
+# aquí, solo para medir y solo dentro de esta función, como hace cmd_summary en
+# `vitals`; no cambia ni un byte de lo que se imprime. Si ese locale no
+# existiera en la máquina se contarían bytes y la línea se degradaría de más,
+# que es el lado seguro.
+# Sin salto de línea final.
+sl_render() {
+  if [ "$fit_w" -gt 0 ]; then
+    case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+      *UTF-8* | *utf8* | *UTF8* | *utf-8*) : ;;
+      *) local LC_ALL=en_US.UTF-8 ;;
+    esac
+    sl_join
+    sl_fit
+  else
+    sl_join
+  fi
+  printf '%s' "$out"
+}
+sl_render

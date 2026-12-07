@@ -2,19 +2,30 @@
 # vitals — resumen de tus sesiones de Claude Code y salud de las cuentas de IA.
 #
 #   vitals                resumen de todas las sesiones (las que te esperan primero)
+#   vitals watch [s]      el mismo resumen, repintado cada s segundos (2 por
+#                         defecto; también `vitals --watch`). Ctrl-C para salir
 #   vitals go [n|nombre]  salta a la sesión (panel de herdr o ventana de iTerm2)
 #   vitals demo [hex] [s]  previsualiza aquí las señales de "te espera" y las revierte
 #   vitals --porcelain    una línea TSV por sesión, para scripts
 #   vitals reset-colors   devuelve esta terminal a su color y quita el badge
+#   vitals cost           costo estimado por proyecto: hoy · 7 días · 30 días · total
+#   vitals cost <nombre>  detalle por día de ese proyecto (parte del nombre vale)
+#   vitals cost --days    gasto total por día de los últimos 14 días
+#   vitals cost --porcelain   fecha, centavos y directorio en TSV, para scripts
+#   vitals cost --prune [d]   borra el historial de las sesiones sin gasto desde
+#                         hace más de d días (400 por defecto); nunca es automático
 #   vitals ai             chequeo rápido de las 3 cuentas de IA (config/credenciales)
 #   vitals ai --live      prueba real de ida y vuelta a las 3 IAs, en paralelo
 #   vitals help           esta ayuda
 #
 # Las "3 IAs" son las cuentas de la metodología tri-audit: Claude Code,
 # OpenAI Codex CLI y Google Gemini API.
+# El costo es un ESTIMADO a precio de lista de la API: sirve para comparar
+# proyectos, no para cuadrar una factura.
 
 configDir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 state_dir="$configDir/vitals-state"
+cost_dir="$configDir/vitals-cost"
 
 # Config y librería compartida (resolviendo el symlink de instalación)
 # shellcheck source=/dev/null
@@ -799,21 +810,40 @@ EOS
 # Ancho de la columna del proyecto en el listado humano.
 PROJ_W=28
 
-cmd_summary() {
-  local rows waiting=0 working=0 idle=0 n=0 pad
-  # El recorte y el relleno cuentan CARACTERES, y bash solo los cuenta bien con
-  # un locale UTF-8: en "C" cuenta bytes, y cortar por bytes puede partir una
-  # "ó" por la mitad. Si el entorno no trae uno (SwiftBar, cron), se fija aquí
-  # y solo para esta función.
+# El recorte y el relleno cuentan CARACTERES, y bash solo los cuenta bien con
+# un locale UTF-8: en "C" cuenta bytes, y cortar por bytes puede partir una "ó"
+# por la mitad. Quien pinte columnas pregunta aquí si el entorno trae uno
+# (SwiftBar y cron no) y, si no, lo fija para sí con
+#   need_utf8 && local LC_ALL=en_US.UTF-8
+# El `local` tiene que ir en la función que pinta: es lo que lo acota a ella.
+need_utf8() {
   case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
-    *UTF-8* | *utf8*) : ;;
-    *) local LC_ALL=en_US.UTF-8 ;;
+    *UTF-8* | *utf8*) return 1 ;;
   esac
+  return 0
+}
+
+# Ajusta un texto a una columna: lo deja en FIT, recortado con "…" si no cabe,
+# y en FIT_PAD los espacios que faltan para llenarla. Devuelve por variables y
+# no por stdout para no costar un subshell por fila, y el relleno se calcula a
+# mano y no con %-28s porque el printf de bash 3.2 rellena contando bytes: un
+# nombre con acentos, o el propio "…", salía corto de espacios.
+fit_col() { # $1 = texto  $2 = ancho de la columna
+  FIT="$1"
+  [ "${#FIT}" -gt "$2" ] && FIT="${FIT:0:$(($2 - 1))}…"
+  FIT_PAD=$(($2 - ${#FIT}))
+}
+
+cmd_summary() {
+  local rows waiting=0 working=0 idle=0 n=0
+  need_utf8 && local LC_ALL=en_US.UTF-8
   rows=$(collect_sessions | sort -t$'\t' -k1,1n -k4,4nr | tr '\t' '\037')
 
   if [ -z "$rows" ]; then
     echo "No hay sesiones de Claude Code activas."
-    exit 0
+    # return y no exit: `vitals watch` llama a esto en bucle, y una pantalla
+    # sin sesiones es un cuadro más, no el final del programa.
+    return 0
   fi
 
   while IFS=$'\037' read -r key state proj secs uuid badge _sidecar _sock _app _bin; do
@@ -832,19 +862,458 @@ cmd_summary() {
     # Un nombre más largo que la columna ("Reclutamiento - Gerente AI
     # Automations") empujaba la edad y el badge fuera de su sitio: se recorta
     # con "…". Solo aquí: --porcelain entrega el nombre completo.
-    # El relleno se calcula a mano y no con %-28s porque el printf de bash 3.2
-    # rellena contando bytes: un nombre con acentos, o el propio "…", salía
-    # corto de espacios.
-    [ "${#proj}" -gt "$PROJ_W" ] && proj="${proj:0:$((PROJ_W - 1))}…"
-    pad=$((PROJ_W - ${#proj}))
+    fit_col "$proj" "$PROJ_W"
     printf '%2d. %s %-11s %s%*s %-7s %s\n' \
-      "$n" "$icon" "$label" "$proj" "$pad" "" "$(vitals_fmt_age "$secs")" "$extra"
+      "$n" "$icon" "$label" "$FIT" "$FIT_PAD" "" "$(vitals_fmt_age "$secs")" "$extra"
   done <<<"$rows"
 
   echo
   echo "── $n sesiones: $working trabajando · $waiting esperándote · $idle detenidas"
   [ "$waiting" -gt 0 ] && echo "   vitals go   salta a la que lleva más tiempo esperándote"
   return 0
+}
+
+# Lo que `vitals` pinta sin argumentos, entero y sin salir: el listado, o el
+# aviso de que todavía no existe ni el directorio de estado. Es una función
+# para que el modo watch pinte exactamente lo mismo que el listado suelto.
+summary_or_empty() {
+  if [ ! -d "$state_dir" ]; then
+    echo "No hay sesiones de Claude Code registradas."
+    return 0
+  fi
+  cmd_summary
+}
+
+# =========================== vitals watch ===========================
+#
+# El listado repintándose solo, para dejarlo en un panel fijo.
+#
+# Sin parpadeo: un `clear` seguido del listado deja la pantalla en blanco el
+# cuarto de segundo que tarda en armarse. Aquí el cuadro se arma ENTERO en una
+# variable y se escribe de una sola vez encima del anterior: cursor a casa,
+# cada línea borra su propia cola (\033[K, por si la de antes era más larga) y
+# al final se borra lo que sobre hacia abajo (\033[J).
+#
+# Se pinta en la pantalla alternativa, como `top` o `less`: al salir, la
+# terminal vuelve a estar como estaba y el historial no se queda con un cuadro
+# por cada repintado. Ahí no hay scroll, así que el cuadro se recorta al alto
+# de la ventana —lo que se pierde es la cola, y las que te esperan van
+# primero— y el ajuste de línea se apaga para que un renglón largo se corte en
+# el borde en vez de doblarse y descuadrar la cuenta de filas.
+#
+# Cada vuelta cuesta lo que un listado (~0.25 s de CPU con 30 sesiones): por
+# eso el intervalo por defecto es 2 s y no 1.
+#
+# Si stdout no es una terminal no hay nada que repintar: un bucle de escapes
+# en un pipe o en un archivo solo lo ensucia. Se imprime el listado una vez y
+# se sale.
+#
+# VITALS_WATCH_MAX no es configuración: es el número de vueltas tras el que el
+# bucle termina solo, y existe para que las pruebas puedan darle fin.
+cmd_watch() { # $1 = segundos entre repintados (2 por defecto)
+  local every="${1:-2}" max="${VITALS_WATCH_MAX:-0}" n=0
+  local body frame line size rows avail total kept el=$'\033[K' nl=$'\n'
+  case "$every" in
+    '' | *[!0-9]*) every=0 ;;
+  esac
+  if [ "$every" -lt 1 ] 2>/dev/null || [ "${#every}" -gt 6 ]; then
+    echo "vitals watch: el intervalo va en segundos enteros, de 1 en adelante (recibí '${1:-}')" >&2
+    return 2
+  fi
+  case "$max" in '' | *[!0-9]*) max=0 ;; esac
+
+  if [ ! -t 1 ]; then
+    summary_or_empty
+    return 0
+  fi
+
+  # Pantalla alternativa, cursor oculto, sin ajuste de línea; y todo de vuelta
+  # a su sitio se salga por donde se salga. Ctrl-C es la salida normal de este
+  # comando, así que no es un error: sale con 0.
+  printf '\033[?1049h\033[?25l\033[?7l'
+  trap 'printf "\033[?7h\033[?25h\033[?1049l"' EXIT
+  trap 'exit 0' INT TERM HUP
+
+  while :; do
+    body=$(summary_or_empty 2>&1)
+
+    # Alto de la ventana, preguntado en cada vuelta porque el panel se puede
+    # redimensionar. Si no se deja medir, no se recorta nada. La terminal se
+    # le pasa a stty por el descriptor 3: dentro de $( ) el 1 ya no es la
+    # terminal sino el pipe de la propia sustitución.
+    { size=$(stty size 2>/dev/null <&3); } 3>&1
+    rows="${size%% *}"
+    case "$rows" in '' | *[!0-9]*) rows=0 ;; esac
+    avail=$((rows - 2))   # la cabecera y su línea en blanco
+    if [ "$rows" -gt 0 ] && [ "$avail" -ge 2 ]; then
+      total=0; kept=""
+      while IFS= read -r line; do
+        total=$((total + 1))
+        [ "$total" -lt "$avail" ] && kept="$kept$line$nl"
+      done <<EOB
+$body
+EOB
+      if [ "$total" -gt "$avail" ]; then
+        body="$kept   … y $((total - avail + 1)) líneas más que no caben en este panel"
+      fi
+    fi
+
+    frame=$(printf '\033[2mvitals · %s · cada %ss · Ctrl-C para salir\033[0m\n\n%s' \
+      "$(date +%H:%M:%S)" "$every" "$body")
+    printf '\033[H%s%s\033[J' "${frame//$nl/$el$nl}" "$el"
+
+    n=$((n + 1))
+    [ "$max" -gt 0 ] && [ "$n" -ge "$max" ] && break
+    sleep "$every"
+  done
+  return 0
+}
+
+# ============================ vitals cost ============================
+#
+# Historial de costo por proyecto. La statusline lo REGISTRA (vitals.sh); esto
+# solo lo lee. El formato es un contrato entre los dos:
+#
+#   $configDir/vitals-cost/<session_id>
+#     línea 1   v1
+#     línea 2   cwd del proyecto (ruta absoluta; puede llevar espacios)
+#     línea 3   last_cents — lo usa el escritor para calcular el delta; aquí
+#               se ignora
+#     resto     AAAA-MM-DD <TAB> centavos gastados ese día (fecha local)
+#
+# Todo lo que no cumpla eso se salta sin error: una versión que no sea v1, un
+# archivo vacío o a medio escribir, una línea de día mal formada, y los
+# temporales del escritor. Para estos últimos vale la misma regla que en
+# vitals-state —un nombre con punto no es una sesión (vitals_is_session_file)—
+# y no es redundante con mirar la línea 1: un temporal ya escrito entero y aún
+# sin renombrar empieza por "v1" igual que el de verdad, y contarlo sumaría la
+# sesión dos veces.
+#
+# Puede haber cientos de archivos, así que no se lanza nada por archivo: UN awk
+# los lee todos. Los nombres le llegan por stdin, uno por línea, y no como
+# argumentos —lo que los escribe son órdenes internas de bash, sin el límite de
+# ARG_MAX que sí tendría `awk prog dir/*`—, y él los abre con getline. Antes de
+# pasárselos se descarta lo que no sea un archivo legible, con `[ ]`, que
+# tampoco es un proceso: a este awk un getline sobre un directorio lo mata
+# («i/o error occurred»), y con él se iría la lectura entera. Así cae también
+# el patrón sin expandir que deja un directorio vacío.
+#
+# Las fechas se comparan como números de día (día juliano), calculados dentro
+# de awk: así "hoy", "hace 7 días" y "hace 30" salen de UNA sola llamada a
+# `date` y no de una por corte ni, peor, de una por fila.
+
+# Funciones de awk que comparten todas las vistas. Va entre comillas simples:
+# dentro no puede haber ningún apóstrofo.
+# shellcheck disable=SC2016  # los $ son de awk, no de bash
+COST_AWK_LIB='
+function jdn(s,   y, m, d, a) {            # "AAAA-MM-DD" -> número de día
+  y = substr(s, 1, 4) + 0; m = substr(s, 6, 2) + 0; d = substr(s, 9, 2) + 0
+  a = int((14 - m) / 12); y = y + 4800 - a; m = m + 12 * a - 3
+  return d + int((153 * m + 2) / 5) + 365 * y + int(y / 4) - int(y / 100) + int(y / 400) - 32045
+}
+function jdate(j,   a, b, c, d, e, m) {    # número de día -> "AAAA-MM-DD"
+  a = j + 32044; b = int((4 * a + 3) / 146097); c = a - int(146097 * b / 4)
+  d = int((4 * c + 3) / 1461); e = c - int(1461 * d / 4); m = int((5 * e + 2) / 153)
+  return sprintf("%04d-%02d-%02d", 100 * b + d - 4800 + int(m / 10), \
+                 m + 3 - 12 * int(m / 10), e - int((153 * m + 2) / 5) + 1)
+}
+function wday(j,   a) {                     # el día juliano 0 cayó en lunes
+  split("lun mar mié jue vie sáb dom", a, " ")
+  return a[j % 7 + 1]
+}
+function money(c) { return sprintf("$%d.%02d", int(c / 100), c % 100) }
+# Importe en una columna de 10, a la derecha; un día o un periodo sin gasto es
+# una raya y no "$0.00". La raya se rellena a mano: este awk cuenta bytes y
+# "—" ocupa tres.
+function rmoney(c) { return c > 0 ? sprintf("%10s", money(c)) : "         —" }
+# Barra proporcional, de w bloques para el máximo; algo > 0 nunca queda en
+# nada. Trae su propia separación para que una línea sin barra no termine en
+# espacios.
+function bar(c, max, w,   k, s) {
+  if (c <= 0 || max <= 0) return ""
+  k = int(c * w / max + 0.5); if (k < 1) k = 1
+  s = "  "; while (k-- > 0) s = s "█"
+  return s
+}
+function tilde(p,   h) {                   # /Users/yo/x -> ~/x
+  h = ENVIRON["HOME"]
+  if (h == "" || h == "/") return p
+  if (p == h) return "~"
+  if (index(p, h "/") == 1) return "~" substr(p, length(h) + 1)
+  return p
+}
+# Lee una fila del TSV agregado (fecha, cents, cwd) y deja el cwd en CWD. El
+# cwd es "todo lo que sigue al segundo tabulador" y no $3, por si la ruta
+# trajera uno.
+function row_cwd(   c) { c = $0; sub(/^[^\t]*\t[^\t]*\t/, "", c); return c }
+# El nombre con el que se muestra cada proyecto: el último componente de su
+# cwd. Si dos cwd DISTINTOS comparten ese nombre (varios "Documents") se les
+# antepone el directorio padre, y si aun así coinciden, la ruta entera con ~:
+# nunca se suman dos proyectos por llamarse igual. Espera order[1..n] con los
+# cwd y deja lab[cwd].
+function mklabels(   i, c, k, a, seen, seen2) {
+  for (i = 1; i <= n; i++) {
+    c = order[i]; k = split(c, a, "/")
+    lab[c] = (k > 1 && a[k] != "") ? a[k] : c
+    par[c] = (k > 2 && a[k - 1] != "") ? a[k - 1] "/" a[k] : c
+    seen[lab[c]]++
+  }
+  for (i = 1; i <= n; i++) { c = order[i]; if (seen[lab[c]] > 1) lab[c] = par[c] }
+  for (i = 1; i <= n; i++) seen2[lab[order[i]]]++
+  for (i = 1; i <= n; i++) { c = order[i]; if (seen2[lab[c]] > 1) lab[c] = tilde(c) }
+}
+'
+
+# Nota al pie de TODA salida humana de `vitals cost`. No es letra pequeña: sin
+# ella, la cifra se lee como "lo que me cobraron", y con una suscripción no lo
+# es.
+cost_note() {
+  echo
+  echo "Costo ESTIMADO a precio de lista de la API; con una suscripción no es lo que"
+  echo "pagas. Sirve para comparar proyectos, no para cuadrar una factura."
+}
+
+cost_today() { date +%Y-%m-%d; }
+
+# El único lector de los archivos de sesión. Según el modo imprime:
+#   agg     una línea "fecha<TAB>cents<TAB>cwd" por (día, cwd), sumando las
+#           sesiones del mismo cwd; sin ordenar
+#   prune   la ruta de cada archivo de sesión VÁLIDO cuyo último día con gasto
+#           es anterior a hoy menos $3 días. Un archivo sin ningún día legible
+#           no se lista: no se puede afirmar que sea viejo, y aquí no se borra
+#           nada de lo que no se esté seguro.
+cost_read() { # $1 = agg|prune  $2 = hoy (AAAA-MM-DD)  $3 = días a conservar
+  local f
+  [ -d "$cost_dir" ] || return 0
+  # shellcheck disable=SC2016  # los $ son de awk, no de bash
+  for f in "$cost_dir"/*; do
+    [ -f "$f" ] && [ -r "$f" ] && printf '%s\n' "$f"
+  done | awk -v mode="$1" -v today="${2:-}" -v keep="${3:-0}" "$COST_AWK_LIB"'
+    BEGIN { if (mode == "prune") tj = jdn(today) }
+    {
+      f = $0
+      name = f; sub(/^.*\//, "", name)
+      if (name ~ /\./) next                     # temporal del escritor
+      ln = 0; cwd = ""; last = ""
+      while ((getline line < f) > 0) {
+        ln++
+        if (ln == 1) { if (line != "v1") break; continue }
+        if (ln == 2) {
+          if (substr(line, 1, 1) != "/") break  # sin cwd no hay a quién cargarlo
+          cwd = line
+          while (length(cwd) > 1 && substr(cwd, length(cwd)) == "/")
+            cwd = substr(cwd, 1, length(cwd) - 1)
+          continue
+        }
+        if (ln == 3) continue                   # last_cents: es del escritor
+        if (line !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]\t[0-9]+$/) continue
+        d = substr(line, 1, 10); c = substr(line, 12) + 0
+        m = substr(d, 6, 2) + 0; dd = substr(d, 9, 2) + 0
+        if (m < 1 || m > 12 || dd < 1 || dd > 31) continue
+        if (d > last) last = d
+        if (c > 0) sum[d "\t" cwd] += c
+      }
+      close(f)
+      if (mode == "prune" && last != "" && tj - jdn(last) > keep) print f
+    }
+    END {
+      if (mode != "agg") exit
+      for (k in sum) { split(k, p, "\t"); printf "%s\t%d\t%s\n", p[1], sum[k], substr(k, 12) }
+    }'
+}
+
+# El TSV de --porcelain, y la entrada de todas las vistas humanas: por fecha y,
+# dentro del día, por cwd. Se ordena en "C" para que el orden no dependa del
+# locale de quien lo llama.
+cost_records() { cost_read agg | LC_ALL=C sort -t "$(printf '\t')" -k1,1 -k3; }
+
+# Ancho de cada columna de importe de la tabla.
+COST_W=11
+
+cost_row() { # $1 = nombre  $2... = celdas ya formateadas, alineadas a la derecha
+  local c pad
+  fit_col "$1" "$PROJ_W"
+  printf '%s%*s' "$FIT" "$FIT_PAD" ""
+  shift
+  for c in "$@"; do
+    pad=$((COST_W - ${#c})); [ "$pad" -lt 1 ] && pad=1
+    printf '%*s%s' "$pad" "" "$c"
+  done
+  printf '\n'
+}
+
+# La tabla por proyecto. awk hace las cuentas y el orden; el relleno de las
+# columnas lo hace bash (cost_row), porque el awk de macOS cuenta bytes y un
+# nombre con acentos descuadraría la fila. Entre los dos, las celdas viajan
+# separadas por 0x1F, igual que las filas de collect_sessions y por lo mismo.
+cost_table() { # $1 = registros agregados
+  local rows name c0 c7 c30 ct
+  need_utf8 && local LC_ALL=en_US.UTF-8
+  # shellcheck disable=SC2016  # los $ son de awk, no de bash
+  rows=$(printf '%s\n' "$1" | awk -F'\t' -v today="$(cost_today)" "$COST_AWK_LIB"'
+    function cell(c) { return c > 0 ? money(c) : "—" }
+    BEGIN { tj = jdn(today) }
+    NF >= 3 {
+      cwd = row_cwd(); if (!(cwd in tot)) order[++n] = cwd
+      age = tj - jdn($1)
+      tot[cwd] += $2; T += $2
+      if (age == 0)              { d0[cwd] += $2;  T0 += $2 }
+      if (age >= 0 && age < 7)   { d7[cwd] += $2;  T7 += $2 }
+      if (age >= 0 && age < 30)  { d30[cwd] += $2; T30 += $2 }
+    }
+    function before(a, b) {      # ¿a va antes que b? más gasto de 7 días primero
+      if (d7[a] != d7[b])   return d7[a] > d7[b]
+      if (d30[a] != d30[b]) return d30[a] > d30[b]
+      if (tot[a] != tot[b]) return tot[a] > tot[b]
+      return lab[a] < lab[b]
+    }
+    END {
+      mklabels()
+      for (i = 2; i <= n; i++) {
+        c = order[i]
+        for (j = i - 1; j >= 1 && before(c, order[j]); j--) order[j + 1] = order[j]
+        order[j + 1] = c
+      }
+      for (i = 1; i <= n; i++) {
+        c = order[i]
+        printf "%s\037%s\037%s\037%s\037%s\n", lab[c], cell(d0[c]), cell(d7[c]), cell(d30[c]), cell(tot[c])
+      }
+      # La fila del total se marca con 0x1E y no con la palabra: un proyecto
+      # puede llamarse TOTAL.
+      printf "\036\037%s\037%s\037%s\037%s\n", cell(T0), cell(T7), cell(T30), cell(T)
+    }')
+  cost_row "PROYECTO" "hoy" "7 días" "30 días" "total"
+  while IFS=$'\037' read -r name c0 c7 c30 ct; do
+    [ -n "$name" ] || continue
+    [ "$name" = $'\036' ] && { echo; name="TOTAL"; }
+    cost_row "$name" "$c0" "$c7" "$c30" "$ct"
+  done <<<"$rows"
+}
+
+# Gasto total por día de los últimos 14, con una barra proporcional al día más
+# caro: la tendencia se ve sin leer las cifras. Los días sin gasto salen
+# igual, vacíos — un hueco en la serie también es información.
+cost_days() { # $1 = registros agregados
+  # shellcheck disable=SC2016  # los $ son de awk, no de bash
+  printf '%s\n' "$1" | awk -F'\t' -v today="$(cost_today)" "$COST_AWK_LIB"'
+    BEGIN { tj = jdn(today); N = 14 }
+    NF >= 3 { day[$1] += $2 }
+    END {
+      for (j = tj - N + 1; j <= tj; j++) { c = day[jdate(j)]; sum += c; if (c > max) max = c }
+      print "Gasto por día, últimos " N " días (todos los proyectos)"
+      print ""
+      for (j = tj - N + 1; j <= tj; j++) {
+        d = jdate(j); c = day[d]
+        printf "%s %s %s%s\n", d, wday(j), rmoney(c), bar(c, max, 30)
+      }
+      print ""
+      printf "%-14s %10s\n", "total", money(sum)
+    }'
+}
+
+# Detalle por día de los proyectos cuyo nombre contiene $2, sin distinguir
+# mayúsculas — la misma regla que `vitals go`. Se compara contra el nombre tal
+# como sale en la tabla, así que "padre/Documents" sirve para elegir uno de
+# dos tocayos. Si coinciden varios, salen todos, cada uno con su bloque: aquí
+# elegir "el primero" en silencio daría la cifra de otro proyecto.
+# El patrón viaja por el entorno y no por -v, que interpretaría sus backslashes.
+cost_project() { # $1 = registros agregados  $2 = patrón
+  # shellcheck disable=SC2016  # los $ son de awk, no de bash
+  printf '%s\n' "$1" | VITALS_COST_PAT="$2" awk -F'\t' "$COST_AWK_LIB"'
+    NF >= 3 {
+      cwd = row_cwd(); if (!(cwd in tot)) order[++n] = cwd
+      k = ++nd[cwd]; dday[cwd, k] = $1; dc[cwd, k] = $2
+      tot[cwd] += $2; if ($2 > max[cwd]) max[cwd] = $2
+    }
+    END {
+      mklabels(); pat = tolower(ENVIRON["VITALS_COST_PAT"])
+      for (i = 1; i <= n; i++) {
+        c = order[i]
+        if (index(tolower(lab[c]), pat) == 0) continue
+        if (hits++) print ""
+        print lab[c] " — " tilde(c)
+        for (k = 1; k <= nd[c]; k++)
+          printf "  %s %s %s%s\n", dday[c, k], wday(jdn(dday[c, k])), rmoney(dc[c, k]), bar(dc[c, k], max[c], 30)
+        printf "  %-14s %10s  (%d %s)\n", "total", money(tot[c]), nd[c], (nd[c] == 1 ? "día con gasto" : "días con gasto")
+      }
+    }'
+}
+
+# Retención. Nunca corre sola: el historial solo se borra cuando alguien lo
+# pide aquí, y solo los archivos de sesión cuyo último día con gasto ya quedó
+# más atrás que el plazo. Lo que no se entiende (temporales, otra versión,
+# archivos sin días) no se toca.
+cost_prune() { # $1 = días a conservar (400 por defecto)
+  local keep="${1:-400}" today f n=0 cutoff
+  local -a batch
+  case "$keep" in '' | *[!0-9]*) keep=0 ;; esac
+  if [ "$keep" -lt 1 ] 2>/dev/null || [ "${#keep}" -gt 6 ]; then
+    echo "vitals cost --prune: los días van en enteros, de 1 en adelante (recibí '${1:-}')" >&2
+    return 2
+  fi
+  today=$(cost_today)
+  batch=()
+  # De a tandas: un `rm` por archivo serían cientos de procesos, y uno solo
+  # con todos podría pasarse del límite de argumentos.
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    batch+=("$f"); n=$((n + 1))
+    if [ "${#batch[@]}" -ge 200 ]; then rm -f -- "${batch[@]}"; batch=(); fi
+  done <<EOP
+$(cost_read prune "$today" "$keep")
+EOP
+  [ "${#batch[@]}" -gt 0 ] && rm -f -- "${batch[@]}"
+  cutoff=$(date -v-"$keep"d +%Y-%m-%d 2>/dev/null)
+  case "$n" in
+    0) echo "Nada que borrar: ninguna sesión lleva más de $keep días sin gasto registrado." ;;
+    1) echo "Borrado 1 archivo de sesión sin gasto desde antes del ${cutoff:-plazo} (más de $keep días)." ;;
+    *) echo "Borrados $n archivos de sesión sin gasto desde antes del ${cutoff:-plazo} (más de $keep días)." ;;
+  esac
+}
+
+cmd_cost() { # argumentos tras `vitals cost`
+  local recs out
+  case "${1:-}" in
+    --prune)
+      cost_prune "${2:-}"
+      return $?
+      ;;
+    --porcelain)
+      # TSV estable para scripts: fecha \t cents \t cwd, una línea por (día,
+      # cwd). Sin datos no imprime nada, y nunca lleva la nota del estimado.
+      cost_records
+      return 0
+      ;;
+    "" | --days) : ;;
+    -*)
+      echo "vitals cost: no conozco la opción '$1'" >&2
+      echo "   vitals cost [nombre] | --days | --porcelain | --prune [días]" >&2
+      return 2
+      ;;
+  esac
+
+  recs=$(cost_records)
+  if [ -z "$recs" ]; then
+    echo "Todavía no hay costo registrado."
+    echo "El historial empieza a llenarse desde que se instaló esta versión, conforme"
+    echo "las sesiones gastan; de lo anterior no hay datos."
+    cost_note
+    return 0
+  fi
+
+  case "${1:-}" in
+    "")     cost_table "$recs" ;;
+    --days) cost_days "$recs" ;;
+    *)
+      out=$(cost_project "$recs" "$1")
+      if [ -z "$out" ]; then
+        echo "Ningún proyecto con costo registrado coincide con '$1'."
+        return 1
+      fi
+      printf '%s\n' "$out"
+      ;;
+  esac
+  cost_note
 }
 
 # ============================ vitals go ============================
@@ -984,6 +1453,15 @@ case "${1:-}" in
     cmd_go "${2:-}"
     exit $?
     ;;
+  watch|--watch)
+    cmd_watch "${2:-}"
+    exit $?
+    ;;
+  cost)
+    shift
+    cmd_cost "$@"
+    exit $?
+    ;;
   --porcelain)
     # TSV estable para consumidores externos (el ítem de barra de menú):
     #   estado \t proyecto \t segundos \t identidad \t badge_audit
@@ -1050,9 +1528,4 @@ $(basename "$PWD")"
     ;;
 esac
 
-if [ ! -d "$state_dir" ]; then
-  echo "No hay sesiones de Claude Code registradas."
-  exit 0
-fi
-
-cmd_summary
+summary_or_empty

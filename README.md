@@ -18,6 +18,8 @@ Con treinta ventanas abiertas repartidas en varios Spaces, un ícono en la statu
 - **Límite de uso de 7 días**: `7d 41%` — lo mismo para la ventana semanal, justo después del de 5 h y con sus mismos niveles y umbrales. Va **compacto** para no alargar la línea: mientras esté por debajo del aviso solo muestra el porcentaje, y desde `VITALS_LIMITS_WARN` añade la cuenta atrás, que es cuando importa saber cuándo se reinicia: `7d 72% ↻2d03h`. Cada ventana puede faltar por su cuenta y entonces solo sale la otra. `VITALS_LIMITS_WEEK=0` apaga solo el semanal
 - Una ventana cuyo reinicio **ya pasó** no se muestra: Claude Code la retira del payload al vencer, así que si sigue llegando es un dato rancio, y su porcentaje —quizá en rojo con ⚠— sería el de una ventana que ya se reinició. Si la fecha de reinicio falta o no es creíble, sale el porcentaje sin cuenta atrás
 - **Rama git** del workspace, con `*` si hay cambios sin commitear
+- **Se ajusta al ancho** del terminal o del panel: si la línea no cabe, en vez de dejar que Claude Code la corte por la derecha (y se lleve lo que haya al final, importe o no) se acorta por pasos, parando en cuanto cabe: se van `📡 rc`, `3IA ✓` y `⚖ ✓` → separadores estrechos (` | `) → la barra del contexto (queda `ctx 12%`) → el ritmo `($/h)` → la cuenta atrás del 7d → el 7d entero si está holgado → la cuenta atrás del 5h si está holgado → el modelo → la rama. Nunca se quita el semáforo ni nada en aviso o alerta. El ancho llega en la variable `COLUMNS` que Claude Code le pasa a la statusline; `VITALS_WIDTH` lo fuerza y `VITALS_FIT=0` desactiva el ajuste
+- **Registra el costo** de cada sesión por día en `~/.claude/vitals-cost/` (un archivo de texto por sesión), que es el historial que lee `vitals cost`. Solo escribe cuando el costo cambia. `VITALS_COST_LOG=0` lo apaga
 - **📡 Remote Control**: aparece al final de la línea mientras la sesión está conectada a claude.ai (vía `CLAUDE_CODE_BRIDGE_SESSION_ID`, requiere Claude Code ≥ 2.1.199)
 - **3IA ✓/✗**: salud de las cuentas de IA de tri-audit, sin costo por refresco: la statusline solo muestra el cache del último `vitals ai --live`, y cuando tiene más de `VITALS_AI_TTL_HOURS` (default 5h) dispara **un** re-chequeo en background con candado compartido entre todas las sesiones. Si una IA falló, sale en rojo con su nombre: `3IA ✗ codex`. Un cache **con fallos** caduca antes: se vuelve a probar a los `VITALS_AI_RETRY_MINUTES` (default 15) en vez de a las 5 h, para que un tropiezo pasajero de la sonda no deje el badge en rojo toda la tarde; el porqué del rojo lo dice `vitals ai`
 - **⚖ tri-audit**: si el proyecto tiene una auditoría tri-audit activa — una metodología de auditoría multi-IA por fases que registra su avance en `.audit/estado.md`, muestra la fase en curso: `⚖ F4` (fase 4 pendiente), `⚖ F2↺` (ciclo de REWORK), `⚖ F7 gate` en amarillo (pausada esperando tu decisión pre-deploy), `⚖ STOP F4` en rojo (stop condition), `⚖ ✓` (iteración completa). También aparece en el CLI `vitals`. Sin `.audit/` no muestra nada
@@ -72,6 +74,8 @@ $ vitals
 
 Solo lista sesiones vivas: cada estado guarda el PID de su proceso `claude`, así que una terminal que cerraste sin más deja de aparecer en vez de seguir gritando "esperando" durante días. A partir de 48 h el tiempo se muestra en días (`16d04h`), y un nombre de proyecto más largo que su columna se recorta con `…` (en `--porcelain` va siempre completo). `vitals help` muestra la ayuda; un subcomando que no existe da error y sale con código 2 en vez de listar.
 
+- **CLI `vitals watch [segundos]`** (o `vitals --watch`): el mismo resumen repintándose solo, para dejarlo en un panel fijo. Refresca cada 2 s por defecto —cada vuelta cuesta lo que un listado, ~0.25 s de CPU con 30 sesiones; por eso no es 1— y acepta otro intervalo en segundos enteros (`vitals watch 5`). No parpadea: arma el cuadro entero y lo escribe encima del anterior, en la pantalla alternativa, así que al salir con Ctrl-C la terminal queda como estaba. Si el listado no cabe en el panel se recorta por abajo (las que te esperan van primero). Con la salida en un pipe o un archivo no hay bucle: imprime el resumen una vez y sale
+
 - **CLI `vitals go`**: trae al frente la ventana de la sesión, cambiando de Space si hace falta. Sin argumentos va a la que lleva más tiempo esperándote; también acepta el número de la lista o parte del nombre del proyecto (`vitals go apollo`). Funciona porque el hook guarda el UUID de sesión de iTerm2 junto al estado
 
 ```
@@ -106,6 +110,30 @@ $ vitals ai
 ```
 
   La sonda de Claude se lanza con `VITALS_PROBE=1` en su entorno, y `vitals-hook.sh` no hace nada cuando la ve: sin eso, el `claude -p` de la prueba se registraba como una sesión más.
+
+- **CLI `vitals cost`**: cuánto ha gastado cada proyecto, a partir del historial que la statusline va registrando en `~/.claude/vitals-cost/` (un archivo por sesión, con el gasto de cada día). Ordenado por lo gastado en los últimos 7 días:
+
+```
+$ vitals cost
+PROYECTO                            hoy     7 días    30 días      total
+nxt-cotizador                     $3.27     $41.80    $126.45    $126.45
+apollo                                —     $15.61     $65.61     $66.61
+nxt/Documents                         —      $3.00      $3.00      $3.00
+
+TOTAL                             $3.27     $60.41    $195.06    $196.06
+
+Costo ESTIMADO a precio de lista de la API; con una suscripción no es lo que
+pagas. Sirve para comparar proyectos, no para cuadrar una factura.
+```
+
+  El proyecto es el último componente del directorio de la sesión; si dos directorios distintos se llaman igual (varios `Documents`) salen con su carpeta padre —o con la ruta entera— en vez de sumarse. Las sesiones del mismo directorio sí se suman, y "hoy / 7 / 30 días" son días de calendario en hora local, con hoy incluido. Además:
+
+  - `vitals cost <nombre>`: detalle por día de ese proyecto. Vale parte del nombre, sin distinguir mayúsculas, como en `vitals go`; si coinciden varios, salen todos
+  - `vitals cost --days`: gasto total por día de los últimos 14 días, con una barra proporcional, para ver la tendencia
+  - `vitals cost --porcelain`: TSV estable para scripts, `fecha<TAB>centavos<TAB>directorio`, una línea por día y directorio
+  - `vitals cost --prune [días]`: borra el historial de las sesiones cuyo último gasto tiene más de esos días (400 por defecto) y dice cuántas borró. Es lo único que borra, y nunca corre solo
+
+  El historial empieza a llenarse cuando se instala esta versión: de lo anterior no hay datos. Y la cifra es un **estimado** a precio de lista de la API, no lo que cobra una suscripción.
 
 ## Ítem de barra de menú (opcional)
 
@@ -169,11 +197,12 @@ Tres piezas:
 
 2. **`vitals-hook.sh`** (hooks): invocado en los eventos del ciclo de vida de cada sesión. Escribe el estado en `~/.claude/vitals-state/<session_id>` (línea 1: estado · 2: directorio del proyecto · 3: identidad de la ventana —el `pane_id` de herdr si la sesión vive en un panel, el UUID de iTerm2 si no— que es lo que permite `vitals go` · 4: PID de `claude`, que es lo que distingue una sesión viva de una terminal cerrada · 5: marca de formato, que dice que el estado lo escribió código que clasifica por `notification_type`; un archivo sin la marca lo dejó una versión anterior y su `waiting` se trata como sospechoso, no como palabra santa), pinta las señales visuales y dispara la notificación de macOS:
    - `UserPromptSubmit` / `PostToolUse` / `PostToolUseFailure` → `working` (verde). El tercero es opcional: cubre el comando que apruebas y termina en error
-   - `Stop` / `SessionStart` → `idle` (amarillo)
+   - `Stop` / `StopFailure` / `SessionStart` → `idle` (amarillo). `StopFailure` es el turno que muere por un error de API: llega en lugar de `Stop`, y se queda en amarillo sin notificación sea cual sea el error (rate limit, servidor, autenticación…), porque no hay nada que contestar y un error así suele tumbar muchas sesiones a la vez
    - `Notification` → depende del `notification_type`, no de que haya llegado una notificación:
      - permiso o pregunta (`permission_prompt`, `worker_permission_prompt`, `agent_needs_input`, `quota_auto_resume_stale`) → `waiting` (rojo) + notificación de macOS si sigue esperando tras `VITALS_NOTIFY_DELAY`
-     - inactividad o fin de tarea (`idle_prompt`, `agent_completed`, `quota_auto_resume_fired`) → `idle` (amarillo), **sin** notificación: una sesión que lleva un minuto quieta no te necesita
-     - cualquier otro tipo, incluido uno que invente una versión futura → **conserva** el estado que ya tenía, que es la degradación segura: no inventa un bloqueo ni borra uno real
+     - reanudación automática tras un límite de uso (`quota_auto_resume_fired`) → `working` (verde): Claude Code retoma la tarea por su cuenta
+     - inactividad o fin de tarea (`idle_prompt`, `agent_completed`, `quota_auto_resume_disabled`) → `idle` (amarillo), **sin** notificación: una sesión que lleva un minuto quieta no te necesita, y una espera por límite de uso que termina sin continuar tampoco tiene nada que contestar
+     - cualquier otro tipo, incluido uno que invente una versión futura → **conserva** el estado que ya tenía, que es la degradación segura: no inventa un bloqueo ni borra uno real. Aquí caen a propósito los de un servidor MCP que pide un dato (`elicitation_dialog`, `elicitation_url_dialog`): posponer la respuesta con Esc no produce ningún evento, y sería un rojo que no se apaga solo
    - `SessionEnd` → borra el estado y restaura tab, fondo y badge
 
    Como mucho una vez cada `VITALS_GC_INTERVAL` segundos (default 60) recoge basura: se van los estados cuyo proceso `claude` ya no existe, los caches sin sesión y los temporales viejos de `herdr.log`. `SessionEnd` limpia lo suyo de inmediato.
@@ -296,6 +325,7 @@ Y en `~/.claude/settings.json` configura la statusline y los hooks (si ya tienes
     "PostToolUse":      [{ "hooks": [{ "type": "command", "command": "$HOME/.claude/vitals-hook.sh", "async": true, "timeout": 5 }] }],
     "PostToolUseFailure": [{ "hooks": [{ "type": "command", "command": "$HOME/.claude/vitals-hook.sh", "async": true, "timeout": 5 }] }],
     "Stop":             [{ "hooks": [{ "type": "command", "command": "$HOME/.claude/vitals-hook.sh", "async": true, "timeout": 5 }] }],
+    "StopFailure":      [{ "hooks": [{ "type": "command", "command": "$HOME/.claude/vitals-hook.sh", "async": true, "timeout": 5 }] }],
     "Notification":     [{ "hooks": [{ "type": "command", "command": "$HOME/.claude/vitals-hook.sh", "async": true, "timeout": 5 }] }],
     "SessionStart":     [{ "hooks": [{ "type": "command", "command": "$HOME/.claude/vitals-hook.sh", "async": true, "timeout": 5 }] }],
     "SessionEnd":       [{ "hooks": [{ "type": "command", "command": "$HOME/.claude/vitals-hook.sh", "async": true, "timeout": 5 }] }]
@@ -303,7 +333,7 @@ Y en `~/.claude/settings.json` configura la statusline y los hooks (si ya tienes
 }
 ```
 
-`PostToolUseFailure` es opcional pero recomendado. Sin él, un comando que apruebas y termina en error no produce ningún evento, y la sesión se queda en rojo hasta la siguiente herramienta que salga bien.
+`PostToolUseFailure` es opcional pero recomendado. Sin él, un comando que apruebas y termina en error no produce ningún evento, y la sesión se queda en rojo hasta la siguiente herramienta que salga bien. `StopFailure` va en el mismo saco: cuando un turno termina por un error de API, Claude Code lo emite en lugar de `Stop`; sin registrarlo, la sesión se queda en verde "trabajando" hasta tu siguiente prompt aunque ya no haga nada.
 
 Límite conocido: Claude Code no emite ningún evento cuando respondes a un permiso; el siguiente llega al terminar la herramienta. Si esta tarda, la sesión sigue en "te espera" hasta que acaba, y el aviso de macOS puede sonar aunque ya hayas respondido.
 
@@ -328,6 +358,9 @@ Algunas que no se explican solas:
 | `VITALS_CTX_WARN` / `VITALS_CTX_ALERT` | `60` / `80` | % de contexto usado a partir del cual el segmento pasa a durazno / a rojo con ⚠ |
 | `VITALS_LIMITS_WARN` / `VITALS_LIMITS_ALERT` | `60` / `80` | Lo mismo para el % gastado de los límites de 5 h y de 7 días. El de aviso es además el punto desde el que el semanal muestra su cuenta atrás |
 | `VITALS_LIMITS_WEEK` | `1` | Límite de 7 días (`7d 41%`) junto al de 5 h. `0` deja solo el de 5 h; `VITALS_LIMITS=0` apaga los dos |
+| `VITALS_FIT` | `1` | Acortar la línea por pasos cuando no cabe en el ancho del terminal. `0` = no acortar nunca (la corta Claude Code por la derecha) |
+| `VITALS_WIDTH` | vacío | Vacío = autodetectar: `COLUMNS` (lo exporta Claude Code) menos 4 columnas de margen. Un número = columnas que la línea no debe pasar, tal cual; úsalo si usas `padding` en `statusLine` o si tu Claude Code no exporta `COLUMNS`. Lo que no sea un número se ignora |
+| `VITALS_COST_LOG` | `1` | Registrar el costo por sesión y día en `~/.claude/vitals-cost/` para `vitals cost`. Independiente de `VITALS_COST`, que solo decide si el costo se muestra. `0` = no registrar |
 | `VITALS_AI_TTL_HOURS` | `5` | Edad del cache del badge 3IA a partir de la cual la statusline lanza un re-chequeo en background |
 | `VITALS_AI_RETRY_MINUTES` | `15` | Lo mismo, pero cuando el cache trae algún fallo. `0` = no adelantar el re-chequeo |
 | `VITALS_AI_RETRY_WAIT` | `3` | Segundos de pausa antes del reintento de una IA que falló en `vitals ai --live`. `0` = reintentar de inmediato |
@@ -365,8 +398,10 @@ Algunas que no se explican solas:
 - [x] Color por segmento, barra de contexto en tres niveles y costo por hora
 - [x] Límites de uso de 5 h y de 7 días con cuenta atrás al reinicio
 - [x] La sonda de `vitals ai --live` no dispara los hooks; reintento y detalle del fallo en el badge 3IA
-- [ ] `vitals --watch` (refresco en vivo del resumen)
-- [ ] Historial de costo por proyecto
+- [x] `vitals watch`: el listado refrescándose solo, sin parpadeo
+- [x] `vitals cost`: historial de costo estimado por proyecto (hoy / 7 / 30 días, por día, `--porcelain`, `--prune`)
+- [x] La línea se ajusta al ancho del panel, quitando primero lo menos urgente
+- [x] `StopFailure`: un turno que muere por error de API ya no deja la sesión en verde
 
 ## Pruebas
 

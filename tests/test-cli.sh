@@ -14,6 +14,9 @@
 #   E  la statusline: un cache con fallos se refresca a los
 #      VITALS_AI_RETRY_MINUTES, uno sano espera sus horas
 #   F  la reconciliación no pregunta a herdr por las sesiones de iTerm2 puro
+#   G  `vitals watch`: sin terminal imprime una vez y sale, el intervalo se
+#      valida, sin sesiones no muere, y en una terminal repinta sin `clear` y
+#      deja el cursor como estaba
 #
 # NINGUNA prueba llama a una IA real: `claude`, `codex` y `curl` son dobles en
 # $VT_JAIL/bin, que va primero en el PATH de la jaula, y antes de cada corrida
@@ -477,6 +480,105 @@ else
   echo "  (F3 saltada: en esta máquina ps sí enseña el entorno de sleep)"
 fi
 kill "$fpid" 2>/dev/null; wait "$fpid" 2>/dev/null
+vt_rmjail
+
+# ---- G: vitals watch ---------------------------------------------------------
+# El bucle solo existe en una terminal. Sin una (un pipe, un archivo, estas
+# pruebas) tiene que comportarse como el listado suelto: una vez y fuera, sin
+# un solo escape. VITALS_WATCH_MAX es lo que le pone fin al bucle cuando sí hay
+# terminal.
+vt_mkjail
+printf '{"result":{"panes":[]}}\n' >"$VT_JAIL/fakes/pane-list.json"
+esc=$(printf '\033')
+cuenta() { printf '%s' "$2" | grep -o "$1" | wc -l | tr -d ' '; }
+
+out=$("$vt_root/vitals" watch 2>&1); rc=$?
+vt_assert_eq "G: sin sesiones y sin terminal: imprime una vez y sale con 0" \
+  "0|No hay sesiones de Claude Code activas." "$rc|$out"
+rmdir "$(vt_state_dir)"
+out=$("$vt_root/vitals" watch 2>&1); rc=$?
+vt_assert_eq "G: ...y sin directorio de estado, lo mismo que el listado suelto" \
+  "0|No hay sesiones de Claude Code registradas." "$rc|$out"
+out=$("$vt_root/vitals" 2>&1); rc=$?
+vt_assert_eq "G: el listado suelto conserva su mensaje y su 0 sin directorio de estado" \
+  "0|No hay sesiones de Claude Code registradas." "$rc|$out"
+mkdir -p "$(vt_state_dir)" "$VT_JAIL/proj/panel"
+vt_state_v2 g1 waiting "$VT_JAIL/proj/panel" "w9:p1" "$$"
+
+suelto=$("$vt_root/vitals" 2>&1)
+for forma in watch --watch; do
+  out=$("$vt_root/vitals" "$forma" 2>&1); rc=$?
+  vt_assert_eq           "G: vitals $forma sin terminal sale con 0" "0" "$rc"
+  vt_assert_eq           "G: ...con lo mismo que el listado suelto" "$suelto" "$out"
+  vt_assert_contains     "G: ...que trae la sesión" "esperando   panel" "$out"
+  vt_assert_not_contains "G: ...y sin ningún escape que ensucie el pipe" "$esc" "$out"
+done
+"$vt_root/vitals" watch 5 >/dev/null 2>&1
+vt_assert_eq "G: un intervalo válido se acepta" "0" "$?"
+
+for malo in 0 abc 1.5 -3 "2 3"; do
+  out=$("$vt_root/vitals" watch "$malo" 2>/dev/null); rc=$?
+  err=$("$vt_root/vitals" watch "$malo" 2>&1 >/dev/null)
+  vt_assert_eq       "G: intervalo '$malo': código 2 y nada por stdout" "2|" "$rc|$out"
+  vt_assert_contains "G: ...y el error dice qué se esperaba" "segundos enteros" "$err"
+done
+
+# Con terminal: `script` da un pty. Dos vueltas a 1 s y termina solo.
+if command -v script >/dev/null 2>&1; then
+  t0=$SECONDS
+  out=$(VITALS_WATCH_MAX=2 script -q /dev/null "$vt_root/vitals" watch 1 2>&1); rc=$?
+  vt_assert_eq "G: con terminal y VITALS_WATCH_MAX=2 termina solo, con 0" "0" "$rc"
+  if [ $((SECONDS - t0)) -le 8 ]; then vt_ok "G: ...en lo que tardan dos vueltas"
+  else vt_bad "G: dos vueltas tardaron $((SECONDS - t0))s"; fi
+  vt_assert_eq           "G: pinta dos cuadros, cada uno con su cabecera" "2" "$(cuenta 'cada 1s' "$out")"
+  vt_assert_eq           "G: ...y su listado" "2" "$(cuenta 'esperando   panel' "$out")"
+  vt_assert_contains     "G: repinta con cursor a casa" "${esc}[H" "$out"
+  vt_assert_contains     "G: ...y borra hasta el final de la pantalla" "${esc}[J" "$out"
+  vt_assert_not_contains "G: sin borrar la pantalla entera, que es lo que parpadea" "${esc}[2J" "$out"
+  vt_assert_contains     "G: oculta el cursor" "${esc}[?25l" "$out"
+  case "$out" in
+    *"${esc}[?25h${esc}[?1049l") vt_ok "G: al salir restaura el cursor y la pantalla" ;;
+    *) vt_bad "G: la salida no termina restaurando cursor y pantalla" ;;
+  esac
+  # Ctrl-C de verdad: un 0x03 escrito en el pty, que es lo que convierte la
+  # terminal en SIGINT para todo el grupo. VITALS_WATCH_MAX va solo de red de
+  # seguridad, para que una regresión falle en vez de colgar la tanda.
+  t0=$SECONDS
+  ( sleep 2; printf '\003'; sleep 1 ) |
+    VITALS_WATCH_MAX=20 script -q "$VT_JAIL/typescript" "$vt_root/vitals" watch 1 >/dev/null 2>&1
+  rc=$?
+  out=$(cat "$VT_JAIL/typescript")
+  if [ "$rc" -eq 0 ] && [ $((SECONDS - t0)) -le 10 ]; then vt_ok "G: Ctrl-C corta el bucle y sale con 0"
+  else vt_bad "G: Ctrl-C no cortó el bucle (rc=$rc, $((SECONDS - t0))s)"; fi
+  case "$out" in
+    *"${esc}[?25h${esc}[?1049l") vt_ok "G: ...restaurando el cursor y la pantalla" ;;
+    *) vt_bad "G: tras Ctrl-C la terminal no queda restaurada" ;;
+  esac
+
+  # Un panel más bajo que el listado: el cuadro se recorta a su alto, y lo
+  # dice, en vez de desbordarse. 9 sesiones son 12 líneas (con el blanco, el
+  # resumen y la pista de `vitals go`); en 7 filas caben la cabecera, su
+  # blanco, 4 sesiones y el aviso por las otras 8.
+  for i in 2 3 4 5 6 7 8 9; do
+    vt_state_v2 "g$i" idle "$VT_JAIL/proj/panel" "w9:p$i" "$$"
+  done
+  # shellcheck disable=SC2016  # $0 es del bash de dentro
+  out=$(VITALS_WATCH_MAX=1 script -q /dev/null bash -c 'stty rows 7 cols 80; exec "$0" watch' \
+    "$vt_root/vitals" 2>&1)
+  vt_assert_eq "G: en un panel de 7 filas el cuadro son 7 líneas" "7" \
+    "$(printf '%s\n' "$out" | grep -c "${esc}\[K")"
+  vt_assert_contains     "G: ...avisa de lo que no cabe" "y 8 líneas más" "$out"
+  vt_assert_not_contains "G: ...y lo que se pierde es la cola" "9 sesiones" "$out"
+  rm -f "$(vt_state_dir)"/g[2-9]
+
+  # Sin sesiones el bucle sigue dando vueltas: antes cmd_summary hacía exit.
+  rm -f "$(vt_state_dir)/g1"
+  out=$(VITALS_WATCH_MAX=2 script -q /dev/null "$vt_root/vitals" watch 1 2>&1); rc=$?
+  vt_assert_eq "G: sin sesiones el bucle no muere: da sus dos vueltas" "0|2|2" \
+    "$rc|$(cuenta 'cada 1s' "$out")|$(cuenta 'No hay sesiones' "$out")"
+else
+  echo "  (G con terminal saltada: no hay \`script\` para dar un pty)"
+fi
 vt_rmjail
 
 vt_summary "test-cli"
