@@ -339,6 +339,8 @@ Límite conocido: Claude Code no emite ningún evento cuando respondes a un perm
 
 Las sesiones abiertas toman los hooks al reiniciarlas. Nota: la primera notificación puede requerir que autorices "Script Editor"/osascript en Ajustes → Notificaciones.
 
+**Si en un proyecto no aparece la línea de vitals:** revisa si ese repo trae su propia `statusLine` en `.claude/settings.json`. La configuración del proyecto manda sobre la tuya, así que ahí Claude Code ejecuta la statusline del repo y no esta (los hooks sí siguen funcionando, porque se suman: la sesión aparece en `vitals`, pero sin tu línea ni su registro de costo). Para recuperarla sin tocar lo que el repo comparte, crea `.claude/settings.local.json` en ese proyecto con el mismo bloque `statusLine` de arriba: es tuyo, no se sube, y tiene prioridad sobre el del proyecto.
+
 ## Configuración
 
 Todo es opcional y viene encendido por defecto. Para cambiar algo:
