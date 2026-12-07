@@ -26,12 +26,19 @@
 #VITALS_CTX_ALERT=80      # % de contexto usado a partir del cual se pinta rojo
 #VITALS_GIT_CACHE_SECS=10 # cada cuántos segundos re-consultar git
 #VITALS_STALE_HOURS=12    # antigüedad tras la cual se descarta un estado sin PID registrado
+#VITALS_GC_INTERVAL=60    # segundos mínimos entre dos recolecciones de basura del hook
+                          # (estados de sesiones muertas y sus caches). 0 = en cada evento
 
 ## vitals ai (salud de las cuentas de IA)
 #VITALS_AI_TIMEOUT=60     # segundos máximos por IA en `vitals ai --live`
 #GEMINI_MODEL=gemini-pro-latest # modelo para el ping a la Gemini API
 #VITALS_AI_BADGE=1        # badge "3IA ✓/✗" en la statusline (usa el cache, nunca llama directo)
 #VITALS_AI_TTL_HOURS=5    # edad máxima del cache antes de re-chequear en background
+#VITALS_AI_RETRY_MINUTES=15 # si el cache trae algún fallo, re-chequear a los N minutos en vez
+                          # de esperar las horas de arriba: un tropiezo pasajero de la sonda no
+                          # deja el badge en rojo toda la tarde. 0 = no adelantar el re-chequeo
+#VITALS_AI_RETRY_WAIT=3   # `vitals ai --live` reintenta una vez la IA que falla antes de darla
+                          # por caída; estos son los segundos de pausa antes del reintento
 
 ## Hook (color de tab y notificaciones)
 #VITALS_TAB_COLOR=1       # pintar el tab de iTerm2 según estado

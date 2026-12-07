@@ -536,9 +536,15 @@ vitals_alive() { # $1 = pid
 
 # ¿El basename es un archivo de sesión y no un cache (.git/.audit/.signal) ni
 # un archivo global (ai-health, ai-refresh.lock)?
+#
+# El basename sale por expansión de parámetros y no de `basename`: el hook llama
+# a esto una vez por archivo del directorio de estado, y con ~180 archivos eran
+# ~180 procesos por evento (medido: la mayor parte del medio segundo que costaba
+# cada PostToolUse). Las rutas que llegan aquí salen de un glob "$dir"/*, así
+# que nunca traen barra final, que es el único caso donde las dos formas dan
+# resultados distintos.
 vitals_is_session_file() { # $1 = ruta
-  local b; b=$(basename "$1")
-  case "$b" in
+  case "${1##*/}" in
     *.*)       return 1 ;;   # cualquier cache o lock lleva punto
     ai-health) return 1 ;;   # cache global del badge 3IA, no es una sesión
     *)         return 0 ;;

@@ -16,7 +16,7 @@ Con treinta ventanas abiertas repartidas en varios Spaces, un ícono en la statu
 - **Costo** acumulado de la sesión en USD
 - **Rama git** del workspace, con `*` si hay cambios sin commitear
 - **📡 Remote Control**: aparece al final de la línea mientras la sesión está conectada a claude.ai (vía `CLAUDE_CODE_BRIDGE_SESSION_ID`, requiere Claude Code ≥ 2.1.199)
-- **3IA ✓/✗**: salud de las cuentas de IA de tri-audit, sin costo por refresco: la statusline solo muestra el cache del último `vitals ai --live`, y cuando tiene más de `VITALS_AI_TTL_HOURS` (default 5h) dispara **un** re-chequeo en background con candado compartido entre todas las sesiones. Si una IA falló, sale en rojo con su nombre: `3IA ✗ codex`
+- **3IA ✓/✗**: salud de las cuentas de IA de tri-audit, sin costo por refresco: la statusline solo muestra el cache del último `vitals ai --live`, y cuando tiene más de `VITALS_AI_TTL_HOURS` (default 5h) dispara **un** re-chequeo en background con candado compartido entre todas las sesiones. Si una IA falló, sale en rojo con su nombre: `3IA ✗ codex`. Un cache **con fallos** caduca antes: se vuelve a probar a los `VITALS_AI_RETRY_MINUTES` (default 15) en vez de a las 5 h, para que un tropiezo pasajero de la sonda no deje el badge en rojo toda la tarde; el porqué del rojo lo dice `vitals ai`
 - **⚖ tri-audit**: si el proyecto tiene una auditoría tri-audit activa — una metodología de auditoría multi-IA por fases que registra su avance en `.audit/estado.md`, muestra la fase en curso: `⚖ F4` (fase 4 pendiente), `⚖ F2↺` (ciclo de REWORK), `⚖ F7 gate` en amarillo (pausada esperando tu decisión pre-deploy), `⚖ STOP F4` en rojo (stop condition), `⚖ ✓` (iteración completa). También aparece en el CLI `vitals`. Sin `.audit/` no muestra nada
 
 **La ventana entera cambia de color según el estado:**
@@ -51,7 +51,7 @@ $ vitals
    vitals go   salta a la que lleva más tiempo esperándote
 ```
 
-Solo lista sesiones vivas: cada estado guarda el PID de su proceso `claude`, así que una terminal que cerraste sin más deja de aparecer en vez de seguir gritando "esperando" durante días.
+Solo lista sesiones vivas: cada estado guarda el PID de su proceso `claude`, así que una terminal que cerraste sin más deja de aparecer en vez de seguir gritando "esperando" durante días. A partir de 48 h el tiempo se muestra en días (`16d04h`), y un nombre de proyecto más largo que su columna se recorta con `…` (en `--porcelain` va siempre completo). `vitals help` muestra la ayuda; un subcomando que no existe da error y sale con código 2 en vez de listar.
 
 - **CLI `vitals go`**: trae al frente la ventana de la sesión, cambiando de Space si hace falta. Sin argumentos va a la que lleva más tiempo esperándote; también acepta el número de la lista o parte del nombre del proyecto (`vitals go apollo`). Funciona porque el hook guarda el UUID de sesión de iTerm2 junto al estado
 
@@ -74,6 +74,19 @@ Claude   ✅ respondió en 7s
 Codex    ✅ respondió en 6s
 Gemini   ✅ respondió en 3s (gemini-pro-latest)
 ```
+
+  Una IA que falla se reintenta **una vez** (tras `VITALS_AI_RETRY_WAIT` segundos, default 3) antes de darla por caída. El resultado queda en `~/.claude/vitals-state/ai-health` —es el cache del badge 3IA— junto con el motivo de cada fallo: la primera línea del error, sin colores, recortada, y nunca con la API key de Gemini. `vitals ai` a secas enseña ese último resultado además del chequeo de configuración, que es como se averigua por qué el badge está en rojo sin gastar otra llamada:
+
+```
+$ vitals ai
+...
+Última prueba real (hace 12m):
+  Claude   ✅ respondió en 7s
+  Codex    ❌ FALLÓ tras 2s — rc=1: ERROR: token expirado
+  Gemini   ✅ respondió en 3s al 2º intento — el 1º: curl: (28) Operation timed out
+```
+
+  La sonda de Claude se lanza con `VITALS_PROBE=1` en su entorno, y `vitals-hook.sh` no hace nada cuando la ve: sin eso, el `claude -p` de la prueba se registraba como una sesión más.
 
 ## Ítem de barra de menú (opcional)
 
@@ -197,7 +210,11 @@ Tres cosas más que solo pasan dentro de un panel:
   en primer plano, y solo la reata si además coincide el directorio. **No
   escribe nada**: un `pane_id` guardado envejece mal, uno recalculado no puede.
   Si ninguna fila lo necesita, no se hace ni una llamada; se puede apagar con
-  `VITALS_HERDR_RECONCILE=0`.
+  `VITALS_HERDR_RECONCILE=0`. Tampoco se pregunta por las sesiones abiertas en
+  una ventana de terminal a secas, que tienen la misma pinta (un UUID) pero
+  nunca serán un panel: se distinguen porque su proceso `claude` nació sin
+  `HERDR_ENV=1` en el entorno (`ps eww`). Ante la duda —`ps` no enseña el
+  entorno de ese proceso— se pregunta como siempre.
 - **El estado de una sesión quieta también se reconcilia.** Un `waiting` escrito
   por una versión anterior —la que traducía cualquier `Notification` a
   "esperando"— no se corrige solo: el evento que lo corregiría es justo el que
@@ -277,6 +294,16 @@ cp vitals.conf.example ~/.claude/vitals.conf
 ```
 
 y descomenta lo que quieras: apagar módulos (`VITALS_COST=0`), cambiar el umbral de alerta de contexto (`VITALS_CTX_ALERT=90`), el retraso de la notificación (`VITALS_NOTIFY_DELAY=30`), etc. Ver [`vitals.conf.example`](vitals.conf.example).
+
+Algunas que no se explican solas:
+
+| Variable | Default | Qué hace |
+|---|---|---|
+| `VITALS_AI_TTL_HOURS` | `5` | Edad del cache del badge 3IA a partir de la cual la statusline lanza un re-chequeo en background |
+| `VITALS_AI_RETRY_MINUTES` | `15` | Lo mismo, pero cuando el cache trae algún fallo. `0` = no adelantar el re-chequeo |
+| `VITALS_AI_RETRY_WAIT` | `3` | Segundos de pausa antes del reintento de una IA que falló en `vitals ai --live`. `0` = reintentar de inmediato |
+| `VITALS_GC_INTERVAL` | `60` | Segundos mínimos entre dos recolecciones de basura del hook (estados de sesiones muertas y sus caches). `0` = en cada evento |
+| `VITALS_PROBE` | — | No es configuración: `vitals ai --live` la pone en `1` solo para su sonda de `claude`, y el hook sale de inmediato si no está vacía. No la definas en tu shell: apagaría los hooks de todas tus sesiones |
 
 ## Requisitos
 

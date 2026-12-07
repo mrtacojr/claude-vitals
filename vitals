@@ -8,6 +8,7 @@
 #   vitals reset-colors   devuelve esta terminal a su color y quita el badge
 #   vitals ai             chequeo rápido de las 3 cuentas de IA (config/credenciales)
 #   vitals ai --live      prueba real de ida y vuelta a las 3 IAs, en paralelo
+#   vitals help           esta ayuda
 #
 # Las "3 IAs" son las cuentas de la metodología tri-audit: Claude Code,
 # OpenAI Codex CLI y Google Gemini API.
@@ -19,6 +20,7 @@ state_dir="$configDir/vitals-state"
 # shellcheck source=/dev/null
 [ -f "$configDir/vitals.conf" ] && . "$configDir/vitals.conf"
 : "${VITALS_AI_TIMEOUT:=60}"
+: "${VITALS_AI_RETRY_WAIT:=3}"
 : "${GEMINI_MODEL:=gemini-pro-latest}"
 : "${VITALS_HERDR_RECONCILE:=1}"
 : "${VITALS_HERDR_RECONCILE_BUDGET_S:=3}"
@@ -36,12 +38,20 @@ fi
 # shellcheck source=/dev/null
 . "$libfile"
 
-fmt_age() { # segundos -> "45s" / "12m" / "1h05m"
+# A partir de 48 h se pasa a días: "388h23m" obliga a dividir de cabeza, y a
+# esa escala los minutos ya no dicen nada. Hay tres copias de esta función
+# (vitals, vitals.sh y menubar/vitals.5s.sh): si cambias una, cambia las tres.
+fmt_age() { # segundos -> "45s" / "12m" / "1h05m" / "16d04h"
   local s=$1
   if [ "$s" -lt 60 ]; then printf '%ds' "$s"
   elif [ "$s" -lt 3600 ]; then printf '%dm' "$((s / 60))"
-  else printf '%dh%02dm' "$((s / 3600))" "$(((s % 3600) / 60))"
+  elif [ "$s" -lt 172800 ]; then printf '%dh%02dm' "$((s / 3600))" "$(((s % 3600) / 60))"
+  else printf '%dd%02dh' "$((s / 86400))" "$(((s % 86400) / 3600))"
   fi
+}
+
+usage() { # la ayuda ES el comentario de cabecera: una sola fuente
+  awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$self"
 }
 
 # ============================ vitals ai ============================
@@ -106,74 +116,263 @@ ai_fast() {
   else
     echo "Gemini   ❌ sin API key (GEMINI_API_KEY o ~/.config/gemini/api_key)"
   fi
+
+  ai_last
 }
 
-ai_live() {
-  local tmp
-  tmp=$(mktemp -d "${TMPDIR:-/tmp}/vitals-ai.XXXXXX")
-  trap 'rm -rf "$tmp"' EXIT
+ai_name() { # claude -> "Claude  " (ancho fijo, sin lanzar awk por cada IA)
+  case "$1" in
+    claude) printf 'Claude  ' ;;
+    codex)  printf 'Codex   ' ;;
+    gemini) printf 'Gemini  ' ;;
+    *)      printf '%-8s' "$1" ;;
+  esac
+}
 
-  echo "Probando las 3 IAs en paralelo (timeout ${VITALS_AI_TIMEOUT}s)..."
-
+# Resultado de la última prueba real, leído del cache que deja `ai --live`.
+# El chequeo de arriba solo mira configuración: puede decir ✅ a las tres con
+# el badge de la statusline en rojo. Esto es lo que explica el badge sin tener
+# que gastar otra llamada a las IAs: cuándo fue la prueba, cuál falló y por qué.
+# Formato del cache (lo escribe ai_live):
+#   línea 1   "claude:OK:5 codex:FAIL:3 gemini:OK:5 "   ← contrato del badge
+#   ts:EPOCH              cuándo terminó la prueba
+#   fail:IA:detalle       por qué falló (tras el reintento)
+#   retry:IA:detalle      respondió al 2º intento; por qué falló el 1º
+ai_last() {
+  local cache="$state_dir/ai-health" line1="" l ts="" now age tok ia st dt rest
+  local d_claude="" d_codex="" d_gemini="" r_claude="" r_codex="" r_gemini="" d r
+  echo
+  if [ ! -f "$cache" ]; then
+    echo "Última prueba real: ninguna todavía (corre: vitals ai --live)"
+    return 0
+  fi
   {
-    t0=$(date +%s)
-    out=$(run_to "$VITALS_AI_TIMEOUT" claude --model haiku -p "Responde únicamente: OK" 2>&1)
-    rc=$?
-    dt=$(( $(date +%s) - t0 ))
-    if [ $rc -eq 0 ] && [ -n "$out" ]; then echo "OK|$dt|$(printf '%s' "$out" | tail -n 1)"
-    else echo "FAIL|$dt|$(printf '%s' "$out" | head -n 1)"; fi
-  } >"$tmp/claude" &
-
-  {
-    t0=$(date +%s)
-    out=$(run_to "$VITALS_AI_TIMEOUT" codex exec --skip-git-repo-check -c sandbox_mode=read-only "Responde únicamente: OK" 2>/dev/null)
-    rc=$?
-    dt=$(( $(date +%s) - t0 ))
-    if [ $rc -eq 0 ] && [ -n "$out" ]; then echo "OK|$dt|$(printf '%s' "$out" | tail -n 1)"
-    else echo "FAIL|$dt|codex exec falló (rc=$rc)"; fi
-  } >"$tmp/codex" &
-
-  {
-    t0=$(date +%s)
-    key=$(gemini_key)
-    if [ -z "$key" ]; then
-      echo "FAIL|0|sin API key"
+    IFS= read -r line1
+    while IFS= read -r l; do
+      case "$l" in
+        ts:*)           ts="${l#ts:}" ;;
+        fail:claude:*)  d_claude="${l#fail:claude:}" ;;
+        fail:codex:*)   d_codex="${l#fail:codex:}" ;;
+        fail:gemini:*)  d_gemini="${l#fail:gemini:}" ;;
+        retry:claude:*) r_claude="${l#retry:claude:}" ;;
+        retry:codex:*)  r_codex="${l#retry:codex:}" ;;
+        retry:gemini:*) r_gemini="${l#retry:gemini:}" ;;
+      esac
+    done
+  } <"$cache"
+  # Un cache escrito por una versión anterior no trae "ts:": su mtime dice lo
+  # mismo, porque nadie más toca ese archivo.
+  case "$ts" in '' | *[!0-9]*) ts=$(stat -f %m "$cache" 2>/dev/null || echo 0) ;; esac
+  now=$(date +%s)
+  age=$((now - ts)); [ "$age" -lt 0 ] && age=0
+  if [ -z "$line1" ]; then
+    echo "Última prueba real: el cache está vacío (corre: vitals ai --live)"
+    return 0
+  fi
+  echo "Última prueba real (hace $(fmt_age "$age")):"
+  for tok in $line1; do
+    ia="${tok%%:*}"; rest="${tok#*:}"; st="${rest%%:*}"; dt="${rest#*:}"
+    case "$ia" in
+      claude) d="$d_claude"; r="$r_claude" ;;
+      codex)  d="$d_codex";  r="$r_codex" ;;
+      gemini) d="$d_gemini"; r="$r_gemini" ;;
+      *)      d=""; r="" ;;
+    esac
+    if [ "$st" = OK ]; then
+      if [ -n "$r" ]; then
+        echo "  $(ai_name "$ia") ✅ respondió en ${dt}s al 2º intento — el 1º: $r"
+      else
+        echo "  $(ai_name "$ia") ✅ respondió en ${dt}s"
+      fi
     else
+      echo "  $(ai_name "$ia") ❌ FALLÓ tras ${dt}s — ${d:-sin detalle guardado}"
+    fi
+  done
+}
+
+# Deja un mensaje de error en condiciones de guardarse y mostrarse: una sola
+# línea (la primera no vacía), sin secuencias ANSI ni caracteres de control,
+# acotada en largo y SIN la API key de Gemini. El resultado va a un archivo que
+# vive horas y que `vitals ai` imprime; ni un error de la API que devuelva la
+# key en eco ni un volcado de mil líneas deben poder llegar ahí. La key se
+# tacha dos veces a propósito: la literal que usó esta prueba, y cualquier cosa
+# con forma de key de Google por si el eco viene de otra.
+ai_detail() { # $1 = texto crudo  $2 = key a tachar (puede ir vacía)
+  local d="$1" nl='
+'
+  while [ "${d#"$nl"}" != "$d" ]; do d="${d#"$nl"}"; done
+  d="${d%%"$nl"*}"
+  [ -n "${2:-}" ] && d="${d//"$2"/[key]}"
+  d=$(printf '%s' "$d" |
+    LC_ALL=C sed -e $'s/\033\\[[0-9;?]*[A-Za-z]//g' \
+                 -e 's/AIza[0-9A-Za-z_-]\{20,\}/[key]/g' |
+    LC_ALL=C tr -d '\000-\037\177')
+  printf '%s' "${d:0:200}"
+}
+
+# Una prueba real a UNA IA. Imprime "ESTADO|segundos|detalle" (detalle ya
+# saneado; en OK va vacío). $2 es un directorio temporal para los stderr.
+ai_probe() { # $1 = claude|codex|gemini  $2 = dir temporal
+  local ia="$1" errf="$2/$1.err" t0 out rc dt key="" raw=""
+  t0=$(date +%s)
+  : >"$errf"
+  case "$ia" in
+    claude)
+      # VITALS_PROBE=1 va SOLO en el entorno de este proceso (por eso `env` y
+      # no un export): el claude de la sonda dispara los hooks globales de
+      # vitals como cualquier otro, y sin esta marca se registraba como una
+      # sesión fantasma y, bajo herdr, le reportaba estados al panel de la
+      # sesión que lanzó el refresco. vitals-hook.sh sale de inmediato si la ve.
+      out=$(run_to "$VITALS_AI_TIMEOUT" env VITALS_PROBE=1 \
+        claude --model haiku -p "Responde únicamente: OK" 2>&1)
+      rc=$?
+      raw="$out"
+      ;;
+    codex)
+      # stderr ya no se tira: codex escribe ahí su diagnóstico, y sin él un
+      # fallo solo decía "rc=1". Va a un archivo y no junto a stdout porque en
+      # una corrida sana stderr trae el banner y no debe contar como respuesta.
+      # Del archivo se prefiere la primera línea que hable de un error; si no
+      # hay ninguna, la última, que es donde codex deja el motivo al morir.
+      out=$(run_to "$VITALS_AI_TIMEOUT" codex exec --skip-git-repo-check \
+        -c sandbox_mode=read-only "Responde únicamente: OK" 2>"$errf")
+      rc=$?
+      raw=$(grep -i -m 1 'error' "$errf" 2>/dev/null)
+      [ -n "$raw" ] || raw=$(grep -v '^[[:space:]]*$' "$errf" 2>/dev/null | tail -n 1)
+      [ -n "$raw" ] || raw="$out"
+      ;;
+    gemini)
+      key=$(gemini_key)
+      if [ -z "$key" ]; then
+        echo "FAIL|0|sin API key"
+        return 0
+      fi
       # La API key va por cabecera y no en la URL: los argumentos de curl son
       # visibles para cualquier proceso local vía `ps`, las cabeceras leídas
-      # desde --config no.
-      out=$(printf 'header = "x-goog-api-key: %s"\n' "$key" | curl -s --config - \
+      # desde --config no. -S hace que curl diga por qué falló (DNS, TLS,
+      # timeout) en vez de devolver vacío sin explicación.
+      out=$(printf 'header = "x-goog-api-key: %s"\n' "$key" | curl -sS --config - \
         --max-time "$VITALS_AI_TIMEOUT" \
         "https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent" \
         -H 'Content-Type: application/json' \
-        -d '{"contents":[{"parts":[{"text":"Responde únicamente: OK"}]}]}' \
-        | jq -r '.candidates[0].content.parts[0].text // ("ERROR: " + (.error.message // "respuesta vacía"))' 2>/dev/null)
-      dt=$(( $(date +%s) - t0 ))
-      case "$out" in
-        ERROR:*|"") echo "FAIL|$dt|${out:-sin respuesta de la API}" ;;
-        *)          echo "OK|$dt|$out" ;;
-      esac
+        -d '{"contents":[{"parts":[{"text":"Responde únicamente: OK"}]}]}' 2>"$errf")
+      rc=$?
+      if [ $rc -ne 0 ]; then
+        raw=$(head -n 1 "$errf" 2>/dev/null); out=""
+        [ -n "$raw" ] || raw="curl falló (rc=$rc)"
+      else
+        out=$(printf '%s' "$out" |
+          jq -r '.candidates[0].content.parts[0].text // ("ERROR: " + (.error.message // "respuesta vacía"))' 2>/dev/null)
+        case "$out" in
+          ERROR:*) raw="$out"; out=""; rc=1 ;;
+          "")      raw="sin respuesta de la API"; rc=1 ;;
+        esac
+      fi
+      ;;
+    *) return 1 ;;
+  esac
+  dt=$(( $(date +%s) - t0 ))
+  if [ $rc -eq 0 ] && [ -n "$out" ]; then
+    echo "OK|$dt|"
+    return 0
+  fi
+  # 143 = 128+SIGTERM: lo mató el watchdog de run_to. Decirlo vale más que la
+  # media línea que el proceso alcanzara a escribir antes de morir.
+  # El código de salida se antepone DESPUÉS de sanear: ai_detail se queda con
+  # la primera línea, y la salida de un claude que falla puede empezar en
+  # blanco.
+  if [ $rc -eq 143 ] && [ "$dt" -ge "$VITALS_AI_TIMEOUT" ]; then
+    raw="sin respuesta en ${VITALS_AI_TIMEOUT}s (timeout)"
+  else
+    raw=$(ai_detail "$raw" "$key")
+    if [ "$ia" != gemini ]; then
+      if [ -z "$raw" ]; then
+        if [ $rc -eq 0 ]; then raw="respuesta vacía"; else raw="sin salida"; fi
+      fi
+      [ $rc -ne 0 ] && raw="rc=$rc: $raw"
     fi
-  } >"$tmp/gemini" &
+  fi
+  echo "FAIL|$dt|$raw"
+}
 
+# Una IA no se da por caída con un solo fallo. Una sonda aislada que falla
+# —un 529, un corte de red de segundos— dejaba el badge en "3IA ✗" durante
+# horas, hasta el siguiente ciclo. Se reintenta UNA vez, tras una pausa corta
+# para no repetir la llamada dentro del mismo tropiezo. Imprime
+# "ESTADO|segundos|intentos|detalle"; si el 2º intento responde, el detalle
+# conserva el motivo del 1º, que es el dato para saber si una cuenta anda
+# inestable aunque el badge esté verde.
+# Sin API key no se reintenta: no es un fallo pasajero, es configuración.
+ai_probe_retry() { # $1 = ia  $2 = dir temporal
+  local r1 r2 st dt detail wait_s="$VITALS_AI_RETRY_WAIT"
+  r1=$(ai_probe "$1" "$2")
+  IFS='|' read -r st dt detail <<<"$r1"
+  if [ "$st" = OK ] || [ "$detail" = "sin API key" ]; then
+    echo "$st|$dt|1|$detail"
+    return 0
+  fi
+  case "$wait_s" in '' | *[!0-9]*) wait_s=3 ;; esac
+  [ "$wait_s" -gt 0 ] && sleep "$wait_s"
+  r2=$(ai_probe "$1" "$2")
+  IFS='|' read -r st dt _ <<<"$r2"
+  if [ "$st" = OK ]; then
+    echo "OK|$dt|2|$detail"
+  else
+    echo "FAIL|$dt|2|${r2#*|*|}"
+  fi
+}
+
+ai_live() {
+  local tmp ia st dt tries detail extra cacheline="" notes="" cachetmp
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/vitals-ai.XXXXXX") || exit 1
+  # shellcheck disable=SC2064  # se expande ahora a propósito: tmp es local
+  trap "rm -rf '$tmp'" EXIT
+
+  echo "Probando las 3 IAs en paralelo (timeout ${VITALS_AI_TIMEOUT}s)..."
+
+  for ia in claude codex gemini; do
+    ai_probe_retry "$ia" "$tmp" >"$tmp/$ia" &
+  done
   wait
   echo
 
-  # Cache para el badge 3IA de la statusline: "ia:ESTADO:latencia ..."
+  # Cache para el badge 3IA de la statusline. La línea 1 es un contrato
+  # ("ia:ESTADO:latencia " por IA, con su espacio final): la leen vitals.sh
+  # —dos veces— y las versiones anteriores, así que no se toca. Todo lo nuevo
+  # va en líneas siguientes, que esos lectores ignoran (ver ai_last).
   mkdir -p "$state_dir"
-  cacheline=""
   for ia in claude codex gemini; do
-    IFS='|' read -r st dt detail <"$tmp/$ia"
+    st=FAIL; dt=0; tries=1; detail=""
+    IFS='|' read -r st dt tries detail <"$tmp/$ia"
+    [ "$st" = OK ] || st=FAIL
+    case "$dt" in '' | *[!0-9]*) dt=0 ;; esac
     cacheline+="${ia}:${st}:${dt} "
-    name=$(printf '%-8s' "$(echo "$ia" | awk '{print toupper(substr($0,1,1)) substr($0,2)}')")
     case "$ia" in gemini) extra=" ($GEMINI_MODEL)" ;; *) extra="" ;; esac
     if [ "$st" = OK ]; then
-      echo "$name ✅ respondió en ${dt}s$extra"
+      if [ "$tries" = 2 ]; then
+        echo "$(ai_name "$ia") ✅ respondió en ${dt}s$extra al 2º intento — el 1º: ${detail:-sin detalle}"
+        notes+="retry:${ia}:${detail:-sin detalle}
+"
+      else
+        echo "$(ai_name "$ia") ✅ respondió en ${dt}s$extra"
+      fi
     else
-      echo "$name ❌ FALLÓ tras ${dt}s$extra — ${detail:-sin detalle}"
+      echo "$(ai_name "$ia") ❌ FALLÓ tras ${dt}s$extra — ${detail:-sin detalle}"
+      notes+="fail:${ia}:${detail:-sin detalle}
+"
     fi
   done
-  printf '%s\n' "$cacheline" >"$state_dir/ai-health"
+  # Escritura atómica: la statusline de cada sesión lee este archivo una vez
+  # por segundo, y un `>` a secas le dejaba ver el archivo truncado —vacío, o
+  # con media línea 1—. El temporal lleva punto en el nombre para que nadie lo
+  # tome por un archivo de sesión, y vive en el mismo directorio para que el
+  # mv sea un rename y no una copia.
+  cachetmp=$(mktemp "$state_dir/ai-health.XXXXXX") || return 1
+  if printf '%s\nts:%s\n%s' "$cacheline" "$(date +%s)" "$notes" >"$cachetmp"; then
+    mv -f "$cachetmp" "$state_dir/ai-health"
+  else
+    rm -f "$cachetmp"
+  fi
 }
 
 # ============ reconciliación de identidad con herdr ============
@@ -248,19 +447,73 @@ herdr_sockets() {
   printf '%s' "$cand" | awk -F'\t' '$1 != "" && !seen[$1]++'
 }
 
+# De las filas pendientes ("pid<TAB>cwd" por línea) devuelve los cwd de las que
+# PUEDEN vivir en un panel de herdr, descartando las que con certeza no.
+#
+# Una sesión abierta en una ventana de iTerm2 a secas tiene por identidad un
+# UUID, igual que la sesión quieta con identidad vieja que la reconciliación
+# existe para curar; por la línea 3 no se distinguen, así que en cada listado se
+# le preguntaba a herdr por todas (`pane list` + un `process-info` por cada
+# panel con el mismo cwd): ~0.4 s cada 5 s, para siempre, por sesiones que
+# nunca van a ser un panel.
+#
+# Lo que sí las distingue es el entorno del propio proceso `claude`. herdr
+# inyecta HERDR_ENV=1 en todo lo que arranca dentro de un panel —es la misma
+# señal con la que el hook y la statusline deciden si están bajo herdr
+# (vitals_in_herdr)—, el entorno con el que nació un proceso no cambia después,
+# y un proceso no se muda de una ventana a un panel: si `claude` nació sin esa
+# variable, no está en primer plano de ningún panel. `ps eww` lo enseña para
+# los procesos del mismo usuario, en UNA llamada para todos los PID.
+#
+# La regla es asimétrica a propósito, porque los dos errores no cuestan igual:
+# preguntar de más cuesta milisegundos; dejar de preguntar por una sesión que sí
+# vive en un panel la dejaría con la identidad vieja y el clic iría a la
+# ventana equivocada. Solo se descarta una fila con prueba positiva de las dos
+# cosas: que el entorno se ve (aparece PATH=, que todo proceso de terminal
+# lleva) y que HERDR_ENV=1 no está en él. Si `ps` falla, no devuelve el PID o
+# no enseña el entorno, la fila se queda y se pregunta como siempre.
+herdr_pending_cwds() { # $1 = "pid<TAB>cwd" por línea
+  local pend="$1" pid cwd pids="" envs p rest no=" " tab
+  tab=$(printf '\t')
+  while IFS="$tab" read -r pid cwd; do
+    case "$pid" in '' | *[!0-9]*) continue ;; esac
+    pids="$pids${pids:+,}$pid"
+  done <<EOP
+$pend
+EOP
+  if [ -n "$pids" ]; then
+    envs=$(ps eww -o pid=,command= -p "$pids" 2>/dev/null)
+    while read -r p rest; do
+      case " $rest " in
+        *" HERDR_ENV=1 "*) ;;
+        *" PATH="*)        no="$no$p " ;;
+      esac
+    done <<EOE
+$envs
+EOE
+  fi
+  while IFS="$tab" read -r pid cwd; do
+    [ -n "$cwd" ] || continue
+    case "$no" in *" $pid "*) continue ;; esac
+    printf '%s\n' "$cwd"
+  done <<EOP
+$pend
+EOP
+}
+
 # Imprime una línea por cada panel con un `claude` en primer plano:
 #   pid \t pane_id \t socket \t app_de_la_ventana \t binario \t cwd
 #
-# Recibe en $1 los cwd de las filas que aún necesitan identidad, uno por línea,
-# y solo pregunta por los paneles cuyo cwd esté en esa lista. No es solo un
-# ahorro: el cruce EXIGE que el cwd coincida (los PID se reciclan), así que un
-# panel con otro directorio no podría casar con ninguna fila y preguntar por él
-# sería trabajo tirado. En régimen normal —una sola fila pendiente— eso deja la
-# reconciliación en dos llamadas.
+# Recibe en $1 las filas que aún necesitan identidad, una "pid<TAB>cwd" por
+# línea, y solo pregunta por los paneles cuyo cwd esté en esa lista. No es solo
+# un ahorro: el cruce EXIGE que el cwd coincida (los PID se reciclan), así que
+# un panel con otro directorio no podría casar con ninguna fila y preguntar por
+# él sería trabajo tirado. En régimen normal —una sola fila pendiente— eso deja
+# la reconciliación en dos llamadas.
 #
 # Sin binario de herdr o sin sockets no llama a nada y no imprime nada: fuera de
 # herdr esto cuesta cero y no deja rastro en el log.
-herdr_pid_map() { # $1 = cwd pendientes, uno por línea
+herdr_pid_map() { # $1 = pendientes, "pid<TAB>cwd" por línea
   local pend="$1" bin cand sock app pane pcwd tmp acc panes diag
   local budget t0="$SECONDS" nl='
 '
@@ -270,6 +523,10 @@ herdr_pid_map() { # $1 = cwd pendientes, uno por línea
   [ -n "$pend" ] || return 0
   bin=$(herdr_bin) || return 0
   cand=$(herdr_sockets) || return 0
+  # Va DESPUÉS de comprobar que hay un herdr al que preguntar: fuera de herdr
+  # ni siquiera se lanza el `ps`.
+  pend=$(herdr_pending_cwds "$pend")
+  [ -n "$pend" ] || return 0
 
   tmp=$(mktemp "${TMPDIR:-/tmp}/vitals-herdr.XXXXXX") || return 0
   acc=$(mktemp "${TMPDIR:-/tmp}/vitals-herdr.XXXXXX") || { rm -f "$tmp"; return 0; }
@@ -397,25 +654,63 @@ EOC
 # la ruta del sidecar en la columna del badge; con una sesión vieja sin identidad
 # metía el badge en la columna de la identidad, y `vitals go` intentaba saltar a
 # una ventana llamada "F3". 0x1F no es espacio en blanco, así que no colapsa.
+#
+# Costo: SwiftBar llama a esto cada 5 s. Con 31 sesiones y 179 archivos se
+# medían cientos de procesos por listado —cinco `sed`, un `basename`, un `stat`
+# y un subshell del badge por sesión—, así que el bucle no lanza NINGÚN proceso
+# por archivo: las cinco líneas se leen con `read`, el nombre del proyecto sale
+# por expansión de parámetros y los mtime de todo el directorio se piden en un
+# solo `stat`.
 collect_sessions() {
   local f state cwd uuid pid proj mt now key badge fmt suspect rows="" pend="" susp=0 map smap
-  local T=$'\t'
+  local T=$'\t' m n i=0 j=0
+  local -a files smt sname
   now=$(date +%s)
-  for f in "$state_dir"/*; do
+
+  # El glob se expande UNA vez y de ahí salen tanto los argumentos del `stat`
+  # como el recorrido: `stat` contesta en el orden en que se le pregunta y se
+  # salta lo que ya no existe, así que su salida se recorre en paralelo con un
+  # índice (j) que solo avanza cuando el nombre coincide. Un archivo que
+  # desapareció entre medias no descuadra a los siguientes, y si `stat` falla
+  # entero cada sesión cae al mismo valor de antes: "ahora".
+  files=("$state_dir"/*)
+  while read -r m n; do
+    [ -n "$n" ] || continue
+    smt[i]=$m; sname[i]=$n; i=$((i + 1))
+  done <<EOS
+$(stat -f '%m %N' "${files[@]}" 2>/dev/null)
+EOS
+
+  for f in "${files[@]}"; do
+    if [ "${sname[j]:-}" = "$f" ]; then mt=${smt[j]}; j=$((j + 1)); else mt=$now; fi
     [ -f "$f" ] || continue
     vitals_is_session_file "$f" || continue
 
-    state=$(sed -n 1p "$f")
-    cwd=$(sed -n 2p "$f")
-    uuid=$(sed -n 3p "$f")
-    pid=$(sed -n 4p "$f")
-    fmt=$(sed -n 5p "$f")
+    # Cinco líneas, y cualquiera puede venir vacía o faltar (los archivos de
+    # versiones anteriores traen cuatro, o dos). Se vacían antes para que una
+    # línea ausente nunca herede el valor de la sesión anterior del bucle, y
+    # los `read` van sueltos —no encadenados con &&— porque el que topa con el
+    # fin del archivo devuelve fallo aunque haya leído una última línea sin
+    # salto. `IFS=` conserva tal cual los espacios de un cwd como
+    # "…/Reportes. DataOffice.".
+    state=""; cwd=""; uuid=""; pid=""; fmt=""
+    {
+      IFS= read -r state; IFS= read -r cwd; IFS= read -r uuid
+      IFS= read -r pid;   IFS= read -r fmt
+    } 2>/dev/null <"$f"
+    # Todo vacío = el archivo desapareció entre el glob y la lectura (SessionEnd
+    # de esa sesión) o se leyó a medio escribir: no hay nada que listar, y
+    # dejarlo pasar pintaba una fila fantasma "¿?" sin PID ni identidad.
+    [ -n "$state$cwd$uuid$pid" ] || continue
 
     vitals_alive "$pid"
     [ $? -eq 1 ] && continue    # 0 = viva · 2 = desconocida (versión anterior)
 
-    proj=$(basename "${cwd:-¿?}")
-    mt=$(stat -f %m "$f" 2>/dev/null || echo "$now")
+    # basename sin proceso: se quitan las barras finales y luego todo hasta la
+    # última barra. "/" se queda como "/", igual que hace basename.
+    proj="${cwd:-¿?}"
+    while [ "$proj" != / ] && [ "${proj%/}" != "$proj" ]; do proj="${proj%/}"; done
+    [ "$proj" = / ] || proj="${proj##*/}"
 
     case "$state" in
       waiting) key=0 ;;
@@ -432,8 +727,12 @@ collect_sessions() {
       suspect=1; susp=1
     fi
 
+    # La comprobación del archivo se adelanta aquí —vitals_audit_badge la
+    # repite— para no pagar un subshell por cada sesión sin auditoría, que son
+    # casi todas.
     badge=""
-    if [ -n "$cwd" ] && type vitals_audit_badge >/dev/null 2>&1; then
+    if [ -n "$cwd" ] && [ -f "$cwd/.audit/estado.md" ] &&
+       type vitals_audit_badge >/dev/null 2>&1; then
       badge=$(vitals_audit_badge "$cwd")
     fi
 
@@ -441,7 +740,7 @@ collect_sessions() {
     # con PID con el que buscarla, con cwd con el que confirmarla, y cuya
     # identidad no sea ya un pane_id.
     if [ -n "$pid" ] && [ -n "$cwd" ] && ! vitals_target_is_pane "$uuid"; then
-      pend="$pend$cwd
+      pend="$pend$pid$T$cwd
 "
     fi
 
@@ -475,7 +774,7 @@ collect_sessions() {
   # cualquier otra cosa, o ningún dato, lo deja: preferimos el falso positivo
   # conocido a inventar un verde.
   map=""; smap=""
-  [ -n "$pend" ] && map=$(herdr_pid_map "$(printf '%s' "$pend" | sort -u)")
+  [ -n "$pend" ] && map=$(herdr_pid_map "$pend")
   [ "$susp" = 1 ] && smap=$(herdr_status_map)
   printf '%s' "$rows" | VITALS_HERDR_MAP="$map" VITALS_HERDR_STATUS="$smap" \
     awk -F'\t' -v OFS='\t' '
@@ -509,8 +808,19 @@ collect_sessions() {
     }'
 }
 
+# Ancho de la columna del proyecto en el listado humano.
+PROJ_W=28
+
 cmd_summary() {
-  local rows waiting=0 working=0 idle=0 n=0
+  local rows waiting=0 working=0 idle=0 n=0 pad
+  # El recorte y el relleno cuentan CARACTERES, y bash solo los cuenta bien con
+  # un locale UTF-8: en "C" cuenta bytes, y cortar por bytes puede partir una
+  # "ó" por la mitad. Si el entorno no trae uno (SwiftBar, cron), se fija aquí
+  # y solo para esta función.
+  case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+    *UTF-8* | *utf8*) : ;;
+    *) local LC_ALL=en_US.UTF-8 ;;
+  esac
   rows=$(collect_sessions | sort -t$'\t' -k1,1n -k4,4nr | tr '\t' '\037')
 
   if [ -z "$rows" ]; then
@@ -531,8 +841,16 @@ cmd_summary() {
       STOP*|*gate*) extra="⚖ $badge ⚠ $extra" ;;
       *)            extra="⚖ $badge $extra" ;;
     esac
-    printf '%2d. %s %-11s %-28s %-7s %s\n' \
-      "$n" "$icon" "$label" "$proj" "$(fmt_age "$secs")" "$extra"
+    # Un nombre más largo que la columna ("Reclutamiento - Gerente AI
+    # Automations") empujaba la edad y el badge fuera de su sitio: se recorta
+    # con "…". Solo aquí: --porcelain entrega el nombre completo.
+    # El relleno se calcula a mano y no con %-28s porque el printf de bash 3.2
+    # rellena contando bytes: un nombre con acentos, o el propio "…", salía
+    # corto de espacios.
+    [ "${#proj}" -gt "$PROJ_W" ] && proj="${proj:0:$((PROJ_W - 1))}…"
+    pad=$((PROJ_W - ${#proj}))
+    printf '%2d. %s %-11s %s%*s %-7s %s\n' \
+      "$n" "$icon" "$label" "$proj" "$pad" "" "$(fmt_age "$secs")" "$extra"
   done <<<"$rows"
 
   echo
@@ -727,9 +1045,20 @@ $(basename "$PWD")"
     fi
     exit 0
     ;;
-  -h|--help)
-    sed -n '2,13p' "$self" | sed 's/^# \{0,1\}//'
+  help|-h|--help)
+    usage
     exit 0
+    ;;
+  "")
+    : # sin argumentos: el listado, más abajo
+    ;;
+  *)
+    # Antes cualquier palabra desconocida caía al listado en silencio: `vitals
+    # help` listaba sesiones y un `vitals gp` mal tecleado parecía funcionar.
+    echo "vitals: no conozco el subcomando '$1'" >&2
+    echo >&2
+    usage >&2
+    exit 2
     ;;
 esac
 

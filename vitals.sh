@@ -24,6 +24,7 @@ configDir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 : "${VITALS_AUDIT_CACHE_SECS:=15}"
 : "${VITALS_AI_BADGE:=1}"
 : "${VITALS_AI_TTL_HOURS:=5}"
+: "${VITALS_AI_RETRY_MINUTES:=15}"
 : "${VITALS_WINDOW_BG:=1}"
 : "${VITALS_BADGE:=1}"
 : "${VITALS_BG_WAITING:=4a1015}"
@@ -64,11 +65,15 @@ EOF
 now=$(date +%s)
 state_dir="$configDir/vitals-state"
 
-fmt_age() { # segundos -> "45s" / "12m" / "1h05m"
+# A partir de 48 h se pasa a días: "388h23m" obliga a dividir de cabeza, y a
+# esa escala los minutos ya no dicen nada. Hay tres copias de esta función
+# (vitals, vitals.sh y menubar/vitals.5s.sh): si cambias una, cambia las tres.
+fmt_age() { # segundos -> "45s" / "12m" / "1h05m" / "16d04h"
   local s=$1
   if [ "$s" -lt 60 ]; then printf '%ds' "$s"
   elif [ "$s" -lt 3600 ]; then printf '%dm' "$((s / 60))"
-  else printf '%dh%02dm' "$((s / 3600))" "$(((s % 3600) / 60))"
+  elif [ "$s" -lt 172800 ]; then printf '%dh%02dm' "$((s / 3600))" "$(((s % 3600) / 60))"
+  else printf '%dd%02dh' "$((s / 86400))" "$(((s % 86400) / 3600))"
   fi
 }
 
@@ -228,9 +233,29 @@ fi
 # La statusline NUNCA llama a las IAs: muestra el cache del último
 # `vitals ai --live` y, si tiene más de VITALS_AI_TTL_HOURS, dispara un
 # refresco en background (una sola vez, con candado compartido entre sesiones).
+# Solo se lee la línea 1 del cache; las siguientes son el detalle de los fallos,
+# que enseña `vitals ai`.
 if [ "$VITALS_AI_BADGE" = 1 ] && [ -f "$libfile" ]; then
   ai_cache="$state_dir/ai-health"
+  ai_line=""; ai_fails=""
+  if [ -f "$ai_cache" ]; then
+    read -r ai_line <"$ai_cache"
+    for tok in $ai_line; do
+      case "$tok" in *:OK:*) : ;; *) ai_fails+="${tok%%:*} " ;; esac
+    done
+  fi
   ai_ttl=$((VITALS_AI_TTL_HOURS * 3600))
+  # Un cache CON fallos caduca antes. Un rojo tiene dos lecturas —la cuenta
+  # está caída, o la sonda tropezó— y con un solo plazo de horas la segunda
+  # se quedaba en pantalla tanto como la primera: una sonda fallida de claude
+  # dejó "3IA ✗ claude" cinco horas con la cuenta sana. Un cache sano conserva
+  # el plazo largo, así que esto no añade ni una llamada mientras todo va bien.
+  # 0 lo desactiva. El `10#` evita que un "08" se lea como octal.
+  case "$VITALS_AI_RETRY_MINUTES" in '' | *[!0-9]*) VITALS_AI_RETRY_MINUTES=15 ;; esac
+  ai_retry=$((10#$VITALS_AI_RETRY_MINUTES * 60))
+  if [ -n "$ai_fails" ] && [ "$ai_retry" -gt 0 ] && [ "$ai_retry" -lt "$ai_ttl" ]; then
+    ai_ttl=$ai_retry
+  fi
   ai_age=$((now - $(stat -f %m "$ai_cache" 2>/dev/null || echo 0)))
   if [ "$ai_age" -ge "$ai_ttl" ]; then
     lock="$state_dir/ai-refresh.lock"
@@ -242,11 +267,6 @@ if [ "$VITALS_AI_BADGE" = 1 ] && [ -f "$libfile" ]; then
     fi
   fi
   if [ -f "$ai_cache" ]; then
-    read -r ai_line <"$ai_cache"
-    ai_fails=""
-    for tok in $ai_line; do
-      case "$tok" in *:OK:*) : ;; *) ai_fails+="${tok%%:*} " ;; esac
-    done
     if [ -z "$ai_fails" ]; then
       parts+=("3IA ✓")
     else

@@ -18,6 +18,21 @@
 # cualquier Notification a "waiting", y su "waiting" es sospechoso, no palabra
 # santa (ver la reconciliación de estado en `vitals`).
 
+# ---- Guarda de sonda ---------------------------------------------------------
+# `vitals ai --live` lanza un `claude -p` para probar la cuenta, y ese Claude
+# dispara estos mismos hooks globales. Sin esta guarda la sonda se registraba
+# como una sesión fantasma con la identidad de ventana de quien la lanzó y, bajo
+# herdr, heredaba HERDR_PANE_ID: le reportaba working/idle —y al terminar,
+# release-agent— al panel del padre, que perdía su agente del sidebar.
+# Va antes que todo lo demás (config, librería, jq) porque una sonda no debe
+# escribir estado, tocar el terminal ni hablar con herdr, y tampoco pagar el
+# costo de averiguarlo. El stdin se consume igual: Claude Code escribe el
+# payload pase lo que pase, y salir sin leerlo le deja un pipe roto.
+if [ -n "${VITALS_PROBE:-}" ]; then
+  cat >/dev/null
+  exit 0
+fi
+
 input=$(cat)
 
 configDir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
@@ -37,6 +52,7 @@ configDir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 : "${VITALS_BADGE_TEXT:=ESPERA}"
 : "${VITALS_ATTENTION:=once}"
 : "${VITALS_STALE_HOURS:=12}"
+: "${VITALS_GC_INTERVAL:=60}"
 : "${VITALS_HERDR_REPORT:=1}"
 : "${VITALS_HERDR_AGENT:=claude}"
 : "${VITALS_HERDR_METADATA:=1}"
@@ -306,12 +322,62 @@ esac
 # con los eventos del hook: una sesión abierta pero inactiva perdía su estado
 # mientras seguía viva, y sus caches quedaban huérfanos para siempre. Ahora la
 # vida de una sesión la define el PID de su proceso claude.
-if type vitals_is_session_file >/dev/null 2>&1; then
-  now=$(date +%s)
+#
+# El barrido completo NO corre en cada evento. Este hook se dispara en cada
+# PostToolUse de cada sesión y el barrido recorre el directorio entero: con 31
+# sesiones y 179 archivos se midió en ~0.5 s por evento, casi todo en procesos
+# lanzados por archivo. Una sesión muerta que tarda un minuto más en
+# desaparecer no le cuesta nada a nadie —`vitals` ya descarta por PID al
+# listar—, así que el barrido corre como mucho una vez cada VITALS_GC_INTERVAL
+# segundos, contados por el mtime de un marcador. SessionEnd no depende de
+# esto: arriba limpia lo suyo de inmediato.
+#
+# El marcador empieza con punto: ningún glob "$state_dir"/* lo ve (ni el de
+# aquí ni los de `vitals`), y por llevar punto tampoco pasaría por sesión.
+#
+# La carrera entre hooks concurrentes se resuelve hacia el lado tolerable. El
+# marcador se toca ANTES de barrer, así que lo normal es que el segundo hook lo
+# encuentre fresco y no repita; si dos lo leen viejo a la vez, barren los dos, y
+# eso es inocuo (todo aquí es `rm -f` y un release-agent idempotente). Lo que
+# no puede pasar es que nadie barra nunca, y por eso toda duda cae hacia barrer:
+# marcador ausente, mtime ilegible o en el futuro (reloj corregido hacia atrás),
+# o un `touch` que falla —entonces simplemente se barre en cada evento, como
+# antes—. Un candado, en cambio, sí podría quedarse puesto para siempre si su
+# dueño muere a medias.
+gc_due() { # $1 = ahora (epoch)
+  local marker="$state_dir/.gc-stamp" every="$VITALS_GC_INTERVAL" mt
+  # `0*` atrapa el 0 («siempre») y de paso los ceros a la izquierda: "010" en
+  # aritmética de shell es octal, y aquí no vale la pena adivinar qué quiso
+  # decir el usuario. El largo se acota para que la resta no desborde.
+  case "$every" in '' | *[!0-9]* | ??????????*) every=60 ;; esac
+  case "$every" in 0*) every=0 ;; esac
+  if [ "$every" -gt 0 ]; then
+    mt=$(stat -f %m "$marker" 2>/dev/null)
+    case "$mt" in
+      '' | *[!0-9]*) ;;   # sin marcador o ilegible: toca barrer
+      *) [ "$mt" -le "$1" ] && [ $(($1 - mt)) -lt "$every" ] && return 1 ;;
+    esac
+  fi
+  : >"$marker" 2>/dev/null
+  return 0
+}
+
+if type vitals_is_session_file >/dev/null 2>&1 && now=$(date +%s) && gc_due "$now"; then
   for f in "$state_dir"/*; do
     [ -f "$f" ] || continue
     vitals_is_session_file "$f" || continue
-    pid=$(sed -n 4p "$f")
+    # Las líneas se leen con el `read` del shell y no con `sed -n Np`: eran dos
+    # procesos por sesión. Cualquiera de las 5 puede venir vacía o faltar (un
+    # archivo de versión vieja trae 4, uno truncado menos), así que las
+    # variables se vacían antes y los `read` van encadenados con `;` y no con
+    # `&&`: uno que choca con el fin de archivo no debe impedir que los demás
+    # dejen su variable en blanco. `IFS=` conserva la línea tal cual, como hacía
+    # sed. Si el archivo desapareció entre el glob y este punto —otro hook lo
+    # barrió—, no se abre y todo queda vacío: cae a la rama de antigüedad, cuyo
+    # stat falla y lo da por reciente; no se borra nada a ciegas. El 2>/dev/null
+    # va ANTES del `<` a propósito: así calla también el aviso de esa apertura.
+    p3="" pid=""
+    { IFS= read -r _; IFS= read -r _; IFS= read -r p3; IFS= read -r pid; } 2>/dev/null <"$f"
     dead=0
     if [ -n "$pid" ]; then
       kill -0 "$pid" 2>/dev/null || dead=1
@@ -326,7 +392,6 @@ if type vitals_is_session_file >/dev/null 2>&1; then
       # solos por TTL; el agente no, hay que soltarlo. El socket y el binario
       # salen del sidecar de esa sesión, no del entorno de esta: la que murió
       # pudo vivir en otro servidor de herdr.
-      p3=$(sed -n 3p "$f")
       if [ "$VITALS_HERDR_REPORT" = 1 ] && type vitals_herdr >/dev/null 2>&1 &&
          vitals_target_is_pane "$p3" && [ -f "$f.herdr" ]; then
         { read -r hsock; read -r _; read -r hbin; } <"$f.herdr"
@@ -342,6 +407,21 @@ if type vitals_is_session_file >/dev/null 2>&1; then
            "$state_dir"/*.herdr "$state_dir"/*.tok; do
     [ -e "$c" ] || continue
     [ -f "${c%.*}" ] || rm -f "$c"
+  done
+  # Temporales de herdr.log que nadie recogió: `mktemp "$diag.XXXXXX"` (el
+  # stderr de cada llamada, y el `.title.XXXXXX` de la notificación) se borran
+  # al terminar, pero un proceso que muere a medias —el plazo externo del hook,
+  # un kill— los deja, y se acumulaban durante meses. Solo los de más de una
+  # hora: uno reciente puede ser de una llamada en curso, y `herdr.log.new` es
+  # el relevo del recorte del log, vivo durante un instante. `herdr.log` mismo
+  # no entra en el patrón, que exige algo después del punto.
+  # El glob va primero para no lanzar `find` cuando no hay nada, que es lo
+  # normal; y es un solo proceso, no un `stat` por archivo.
+  for t in "$state_dir"/herdr.log.*; do
+    [ -e "$t" ] || continue
+    find "$state_dir" -maxdepth 1 -type f -name 'herdr.log.*' -mmin +60 \
+      -exec rm -f {} + 2>/dev/null
+    break
   done
 fi
 

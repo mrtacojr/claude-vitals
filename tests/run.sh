@@ -7,7 +7,7 @@
 cd "$(dirname "$0")" || exit 1
 
 fallas=0
-for t in test-estado.sh test-jaula.sh; do
+for t in test-estado.sh test-jaula.sh test-hook-gc.sh test-cli.sh; do
   printf '== %s ==\n' "$t"
   bash "$t" || fallas=1
   printf '\n'

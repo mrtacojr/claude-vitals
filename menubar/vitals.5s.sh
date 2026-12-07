@@ -19,11 +19,15 @@
 self="$0"; [ -L "$self" ] && self="$(readlink "$self")"
 VITALS="$(cd "$(dirname "$self")/.." && pwd)/vitals"
 
-fmt_age() { # segundos -> "45s" / "12m" / "1h05m"
+# A partir de 48 h se pasa a días: "388h23m" obliga a dividir de cabeza, y a
+# esa escala los minutos ya no dicen nada. Hay tres copias de esta función
+# (vitals, vitals.sh y menubar/vitals.5s.sh): si cambias una, cambia las tres.
+fmt_age() { # segundos -> "45s" / "12m" / "1h05m" / "16d04h"
   local s=$1
   if [ "$s" -lt 60 ]; then printf '%ds' "$s"
   elif [ "$s" -lt 3600 ]; then printf '%dm' "$((s / 60))"
-  else printf '%dh%02dm' "$((s / 3600))" "$(((s % 3600) / 60))"
+  elif [ "$s" -lt 172800 ]; then printf '%dh%02dm' "$((s / 3600))" "$(((s % 3600) / 60))"
+  else printf '%dd%02dh' "$((s / 86400))" "$(((s % 86400) / 3600))"
   fi
 }
 
