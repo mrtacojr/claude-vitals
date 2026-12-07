@@ -168,7 +168,7 @@ Tres piezas:
 1. **`vitals.sh`** (statusline): Claude Code invoca el comando configurado en `statusLine` de `~/.claude/settings.json` en cada refresco, pasándole un JSON por stdin (modelo, ventana de contexto, costo, límites de uso, session_id, workspace...). Con `refreshInterval: 1` se re-ejecuta cada segundo, lo que permite el parpadeo y el conteo de tiempo detenido. La consulta a git se cachea unos segundos para no castigar repos grandes. Si el stdin llega vacío o no es JSON, imprime solo `vitals: sin datos` y sale con 0 sin tocar ningún archivo: Claude Code deja la barra en blanco cuando la statusline no imprime nada o falla, y eso no se distinguiría de no tenerla instalada.
 
 2. **`vitals-hook.sh`** (hooks): invocado en los eventos del ciclo de vida de cada sesión. Escribe el estado en `~/.claude/vitals-state/<session_id>` (línea 1: estado · 2: directorio del proyecto · 3: identidad de la ventana —el `pane_id` de herdr si la sesión vive en un panel, el UUID de iTerm2 si no— que es lo que permite `vitals go` · 4: PID de `claude`, que es lo que distingue una sesión viva de una terminal cerrada · 5: marca de formato, que dice que el estado lo escribió código que clasifica por `notification_type`; un archivo sin la marca lo dejó una versión anterior y su `waiting` se trata como sospechoso, no como palabra santa), pinta las señales visuales y dispara la notificación de macOS:
-   - `UserPromptSubmit` / `PostToolUse` → `working` (verde)
+   - `UserPromptSubmit` / `PostToolUse` / `PostToolUseFailure` → `working` (verde). El tercero es opcional: cubre el comando que apruebas y termina en error
    - `Stop` / `SessionStart` → `idle` (amarillo)
    - `Notification` → depende del `notification_type`, no de que haya llegado una notificación:
      - permiso o pregunta (`permission_prompt`, `worker_permission_prompt`, `agent_needs_input`, `quota_auto_resume_stale`) → `waiting` (rojo) + notificación de macOS si sigue esperando tras `VITALS_NOTIFY_DELAY`
@@ -176,7 +176,7 @@ Tres piezas:
      - cualquier otro tipo, incluido uno que invente una versión futura → **conserva** el estado que ya tenía, que es la degradación segura: no inventa un bloqueo ni borra uno real
    - `SessionEnd` → borra el estado y restaura tab, fondo y badge
 
-   En cada invocación recoge basura: se van los estados cuyo proceso `claude` ya no existe y los caches sin sesión.
+   Como mucho una vez cada `VITALS_GC_INTERVAL` segundos (default 60) recoge basura: se van los estados cuyo proceso `claude` ya no existe, los caches sin sesión y los temporales viejos de `herdr.log`. `SessionEnd` limpia lo suyo de inmediato.
 
 3. **`vitals`** (CLI): lee `~/.claude/vitals-state/`, descarta las sesiones muertas y lista el resto, las que te esperan primero. `vitals go` trae al frente la sesión: con AppleScript si vive en una ventana de iTerm2, con `herdr agent focus` si vive en un panel de herdr.
 
@@ -294,6 +294,7 @@ Y en `~/.claude/settings.json` configura la statusline y los hooks (si ya tienes
   "hooks": {
     "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "$HOME/.claude/vitals-hook.sh", "async": true, "timeout": 5 }] }],
     "PostToolUse":      [{ "hooks": [{ "type": "command", "command": "$HOME/.claude/vitals-hook.sh", "async": true, "timeout": 5 }] }],
+    "PostToolUseFailure": [{ "hooks": [{ "type": "command", "command": "$HOME/.claude/vitals-hook.sh", "async": true, "timeout": 5 }] }],
     "Stop":             [{ "hooks": [{ "type": "command", "command": "$HOME/.claude/vitals-hook.sh", "async": true, "timeout": 5 }] }],
     "Notification":     [{ "hooks": [{ "type": "command", "command": "$HOME/.claude/vitals-hook.sh", "async": true, "timeout": 5 }] }],
     "SessionStart":     [{ "hooks": [{ "type": "command", "command": "$HOME/.claude/vitals-hook.sh", "async": true, "timeout": 5 }] }],
@@ -302,7 +303,7 @@ Y en `~/.claude/settings.json` configura la statusline y los hooks (si ya tienes
 }
 ```
 
-Opcional pero recomendado: registra también `PostToolUseFailure` con la misma entrada. Sin él, un comando que apruebas y termina en error no produce ningún evento, y la sesión se queda en rojo hasta la siguiente herramienta que salga bien.
+`PostToolUseFailure` es opcional pero recomendado. Sin él, un comando que apruebas y termina en error no produce ningún evento, y la sesión se queda en rojo hasta la siguiente herramienta que salga bien.
 
 Límite conocido: Claude Code no emite ningún evento cuando respondes a un permiso; el siguiente llega al terminar la herramienta. Si esta tarda, la sesión sigue en "te espera" hasta que acaba, y el aviso de macOS puede sonar aunque ya hayas respondido.
 
@@ -361,6 +362,9 @@ Algunas que no se explican solas:
 - [x] Ítem de barra de menú con contador y salto de un clic (SwiftBar)
 - [x] Reconciliar contra herdr el `waiting` heredado de versiones anteriores
 - [x] Jaula de pruebas: imposible alcanzar el herdr o el osascript reales desde un test
+- [x] Color por segmento, barra de contexto en tres niveles y costo por hora
+- [x] Límites de uso de 5 h y de 7 días con cuenta atrás al reinicio
+- [x] La sonda de `vitals ai --live` no dispara los hooks; reintento y detalle del fallo en el badge 3IA
 - [ ] `vitals --watch` (refresco en vivo del resumen)
 - [ ] Historial de costo por proyecto
 
